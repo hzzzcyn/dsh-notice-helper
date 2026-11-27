@@ -1,0 +1,6 @@
+# 把本包作为插件插入 DSH 插件栈。
+# 这行加载包主入口（lib/index.js）作为 host 半；
+# package.json 的 dsh.client 声明让 web app 把 ./client 当作浏览器半加载。
+- insert:
+    - id: dsh-notice-helper
+      name: dsh-notice-helper

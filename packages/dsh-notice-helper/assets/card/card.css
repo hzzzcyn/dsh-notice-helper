@@ -1,0 +1,348 @@
+/*
+ * DSH notice card. The window is 380x120, frameless and transparent, so every
+ * border, shadow and radius here is drawn by CSS on the card itself - there is
+ * no OS chrome to lean on. Colours are all variables so a theme can be wired in
+ * later; light mode simply overrides the root block.
+ */
+
+:root {
+  --card-radius: 14px;
+  --card-bg: rgba(30, 32, 38, 0.97);
+  --card-border: rgba(255, 255, 255, 0.09);
+  --card-border-hover: rgba(255, 255, 255, 0.16);
+  --text-primary: #edeef1;
+  --text-secondary: rgba(237, 238, 241, 0.62);
+  --text-muted: rgba(237, 238, 241, 0.42);
+  --surface-hover: rgba(255, 255, 255, 0.1);
+  --shadow-near: 0 2px 6px rgba(0, 0, 0, 0.3);
+  --shadow-far: 0 12px 28px rgba(0, 0, 0, 0.38);
+  /* Accent defaults (kind "other"); the data-kind rules below override both. */
+  --accent: #94a3b8;
+  --accent-strong: #cbd5e1;
+  --font-stack: "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", system-ui, sans-serif;
+}
+
+/*
+ * Theme is decided on the host side and written as data-theme on <html>, so a
+ * card looks the same whether it was cold-started with a payload or woken up by
+ * a pipe message. `system` leaves the attribute off and falls back to the media
+ * query below - that is the only path that still respects the OS setting.
+ */
+:root[data-theme="light"] {
+  --card-bg: rgba(255, 255, 255, 0.98);
+  --card-border: rgba(16, 18, 22, 0.08);
+  --card-border-hover: rgba(16, 18, 22, 0.16);
+  --text-primary: #1b1d22;
+  --text-secondary: rgba(27, 29, 34, 0.58);
+  --text-muted: rgba(27, 29, 34, 0.38);
+  --surface-hover: rgba(16, 18, 22, 0.08);
+  --shadow-near: 0 2px 6px rgba(16, 18, 22, 0.12);
+  --shadow-far: 0 12px 28px rgba(16, 18, 22, 0.18);
+}
+
+/* Explicit dark keeps the :root values; the selector exists so a light OS with
+ * data-theme="dark" cannot be flipped back by the media query below. */
+:root[data-theme="dark"] {
+  --card-bg: rgba(30, 32, 38, 0.97);
+  --card-border: rgba(255, 255, 255, 0.09);
+  --card-border-hover: rgba(255, 255, 255, 0.16);
+  --text-primary: #edeef1;
+  --text-secondary: rgba(237, 238, 241, 0.62);
+  --text-muted: rgba(237, 238, 241, 0.42);
+  --surface-hover: rgba(255, 255, 255, 0.1);
+  --shadow-near: 0 2px 6px rgba(0, 0, 0, 0.3);
+  --shadow-far: 0 12px 28px rgba(0, 0, 0, 0.38);
+}
+
+@media (prefers-color-scheme: light) {
+  :root:not([data-theme]) {
+    --card-bg: rgba(255, 255, 255, 0.98);
+    --card-border: rgba(16, 18, 22, 0.08);
+    --card-border-hover: rgba(16, 18, 22, 0.16);
+    --text-primary: #1b1d22;
+    --text-secondary: rgba(27, 29, 34, 0.58);
+    --text-muted: rgba(27, 29, 34, 0.38);
+    --surface-hover: rgba(16, 18, 22, 0.08);
+    --shadow-near: 0 2px 6px rgba(16, 18, 22, 0.12);
+    --shadow-far: 0 12px 28px rgba(16, 18, 22, 0.18);
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  overflow: hidden;
+  font-family: var(--font-stack);
+  -webkit-font-smoothing: antialiased;
+}
+
+#card {
+  position: relative;
+  display: flex;
+  width: 100%;
+  height: 100%;
+  padding: 13px 14px 11px 15px;
+  border: 1px solid var(--card-border);
+  border-radius: var(--card-radius);
+  background: var(--card-bg);
+  box-shadow: var(--shadow-near), var(--shadow-far);
+  color: var(--text-primary);
+  overflow: hidden;
+  cursor: pointer;
+  user-select: none;
+  animation: card-in 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  transition: filter 140ms ease, border-color 140ms ease;
+}
+
+/* Hover only lifts brightness: moving the box would make the window jitter. */
+#card:hover {
+  filter: brightness(1.03);
+  border-color: var(--card-border-hover);
+}
+
+/* --- kind accent ------------------------------------------------------- */
+
+#accent {
+  position: absolute;
+  left: 0;
+  top: 12px;
+  bottom: 12px;
+  width: 4px;
+  border-radius: 0 4px 4px 0;
+  background: linear-gradient(180deg, var(--accent), var(--accent-strong));
+}
+
+#card[data-kind="approval"] {
+  --accent: #f59e0b;
+  --accent-strong: #fbbf24;
+}
+
+#card[data-kind="question"] {
+  --accent: #3b82f6;
+  --accent-strong: #60a5fa;
+}
+
+#card[data-kind="plan-review"] {
+  --accent: #a855f7;
+  --accent-strong: #c084fc;
+}
+
+#card[data-kind="other"] {
+  --accent: #94a3b8;
+  --accent-strong: #cbd5e1;
+}
+
+/* 0.9.0 completion cards: green = success, red = failure. */
+#card[data-kind="complete"] {
+  --accent: #10b981;
+  --accent-strong: #34d399;
+}
+
+#card[data-kind="failed"] {
+  --accent: #ef4444;
+  --accent-strong: #f87171;
+}
+
+/* --- content ---------------------------------------------------------- */
+
+#content {
+  display: flex;
+  flex: 1 1 auto;
+  min-width: 0;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
+}
+
+#head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+#icon {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  color: var(--accent);
+}
+
+#icon .glyph {
+  display: none;
+  width: 16px;
+  height: 16px;
+}
+
+/* Exactly one glyph is rendered, chosen by the kind the renderer reports. */
+#card[data-kind="approval"] #icon .glyph[data-kind-icon="approval"],
+#card[data-kind="question"] #icon .glyph[data-kind-icon="question"],
+#card[data-kind="plan-review"] #icon .glyph[data-kind-icon="plan-review"],
+#card[data-kind="other"] #icon .glyph[data-kind-icon="other"],
+#card[data-kind="complete"] #icon .glyph[data-kind-icon="complete"],
+#card[data-kind="failed"] #icon .glyph[data-kind-icon="failed"] {
+  display: block;
+}
+
+#title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 18px;
+  letter-spacing: 0.01em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#close {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-secondary);
+  cursor: pointer;
+  opacity: 0.35;
+  transition: opacity 140ms ease, background-color 140ms ease;
+}
+
+#close svg {
+  width: 12px;
+  height: 12px;
+}
+
+#card:hover #close {
+  opacity: 1;
+}
+
+#close:hover {
+  background: var(--surface-hover);
+  color: var(--text-primary);
+}
+
+#close:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+  opacity: 1;
+}
+
+#body {
+  margin: 0;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  font-size: 12px;
+  line-height: 17px;
+  color: var(--text-secondary);
+  word-break: break-word;
+}
+
+#meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--text-muted);
+}
+
+#label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#hint {
+  flex: 0 0 auto;
+}
+
+/* --- ttl progress ------------------------------------------------------ */
+
+#ttl {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  border-radius: 0 0 var(--card-radius) var(--card-radius);
+  background: linear-gradient(90deg, var(--accent), var(--accent-strong));
+  transform-origin: left center;
+  opacity: 0.85;
+  /* --ttl-ms is set by the renderer from the payload's ttlMs. */
+  animation: ttl-drain var(--ttl-ms, 8000ms) linear forwards;
+}
+
+/* The main process pauses its close timer while hovered; mirror that here. */
+#card:hover #ttl {
+  animation-play-state: paused;
+}
+
+/* --- motion ------------------------------------------------------------ */
+
+@keyframes card-in {
+  from {
+    opacity: 0;
+    transform: translateX(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes card-out {
+  from {
+    opacity: 1;
+    transform: translateX(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateX(6px);
+  }
+}
+
+@keyframes ttl-drain {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
+}
+
+/* main.cjs adds .is-leaving and destroys the window after ~120ms. */
+#card.is-leaving {
+  animation: card-out 120ms ease-out both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  #card,
+  #card.is-leaving {
+    animation: none;
+  }
+
+  #ttl {
+    animation: none;
+    width: 40%;
+  }
+}

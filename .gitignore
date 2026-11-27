@@ -1,0 +1,20 @@
+# build output
+dist/
+
+# logs / runtime data
+*.log
+logs/
+
+# internal dev-agent config (not part of the plugin)
+.agents/
+
+# editor / user files
+*.user
+*.suo
+.vs/
+.vscode/
+
+# temp / backups
+*.tmp
+*.bak-*
+*.rsp

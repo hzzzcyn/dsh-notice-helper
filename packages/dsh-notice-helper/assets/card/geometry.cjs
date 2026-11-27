@@ -1,0 +1,92 @@
+'use strict';
+
+// Pure placement math, shared by the Electron main process and the offline
+// self-check. Coordinates are DIP and always relative to the work area origin,
+// so a secondary monitor at x=1920 gets its own bottom-right corner.
+//
+// `checkAnchor` is shared with the host half (lib/presenter.js imports this
+// file): the "is this rectangle a real window position?" rule must be identical
+// on both sides, or the presenter would accept an anchor the card then throws
+// away.
+const { CARD_HEIGHT, CARD_MARGIN, CARD_WIDTH } = require('./constants.cjs');
+
+/**
+ * Anything smaller than this is not a window: a minimized window answers
+ * GetWindowRect with the -32000 sentinel and a 160x28 rect, and a 1x1 rect is a
+ * tool window nobody is looking at.
+ */
+const MIN_ANCHOR_SIZE = 50;
+
+function finite(value, fallback) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+/**
+ * Bottom-right corner inside a work area.
+ *
+ * @param {{x?: number, y?: number, width?: number, height?: number}} workArea
+ * @param {{width?: number, height?: number}} [size]
+ * @param {number} [margin]
+ * @returns {{x: number, y: number}}
+ */
+function placeCard(workArea, size = {}, margin = CARD_MARGIN) {
+  const area = workArea && typeof workArea === 'object' ? workArea : {};
+  const x0 = finite(area.x, 0);
+  const y0 = finite(area.y, 0);
+  const areaWidth = Math.max(0, finite(area.width, CARD_WIDTH));
+  const areaHeight = Math.max(0, finite(area.height, CARD_HEIGHT));
+  const width = Math.max(1, finite(size.width, CARD_WIDTH));
+  const height = Math.max(1, finite(size.height, CARD_HEIGHT));
+  const gap = Math.max(0, finite(margin, CARD_MARGIN));
+
+  // Clamp to the work-area origin when the card is larger than the screen.
+  const x = Math.max(x0, x0 + areaWidth - width - gap);
+  const y = Math.max(y0, y0 + areaHeight - height - gap);
+  return { x, y };
+}
+
+/** True when two rectangles share at least one pixel. Zero-width edges never do. */
+function intersects(a, b) {
+  if (!a || !b) return false;
+  const ax = finite(a.x, 0);
+  const ay = finite(a.y, 0);
+  const aw = finite(a.width, 0);
+  const ah = finite(a.height, 0);
+  const bx = finite(b.x, 0);
+  const by = finite(b.y, 0);
+  const bw = finite(b.width, 0);
+  const bh = finite(b.height, 0);
+  return ax < bx + bw && bx < ax + aw && ay < by + bh && by < ay + ah;
+}
+
+/**
+ * Is `rect` usable as the card's anchor?
+ *
+ * Rejects the two real-machine failure modes (docs/DECISIONS.md D14):
+ *   - a minimized window's sentinel rect (-32000,-32000,160x28) - too small;
+ *   - a rectangle that touches none of the known screens - offscreen.
+ *
+ * @param {{x: number, y: number, width: number, height: number} | null} rect
+ * @param {Array<{x?: number, y?: number, width?: number, height?: number}>} [screens]
+ *   Screen or work-area rectangles. An empty list means "screen geometry
+ *   unknown": only the size rule applies, because guessing is worse than
+ *   trusting the caller.
+ * @returns {{ok: boolean, reason: string | null}}
+ */
+function checkAnchor(rect, screens = []) {
+  if (!rect || typeof rect !== 'object') return { ok: false, reason: 'no-rect' };
+  const { x, y, width, height } = rect;
+  if (![x, y, width, height].every((number) => typeof number === 'number' && Number.isFinite(number))) {
+    return { ok: false, reason: 'rect-not-finite' };
+  }
+  if (width < MIN_ANCHOR_SIZE || height < MIN_ANCHOR_SIZE) {
+    return { ok: false, reason: `rect-too-small(${width}x${height})` };
+  }
+  const list = (Array.isArray(screens) ? screens : []).filter(Boolean);
+  if (list.length > 0 && !list.some((screen) => intersects(rect, screen))) {
+    return { ok: false, reason: `rect-offscreen(${x},${y} ${width}x${height})` };
+  }
+  return { ok: true, reason: null };
+}
+
+module.exports = { placeCard, checkAnchor, intersects, MIN_ANCHOR_SIZE };
