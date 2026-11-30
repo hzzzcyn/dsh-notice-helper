@@ -55,11 +55,14 @@ New-Item -ItemType Junction -Path "$profileDir\node_modules\dsh-notice-helper" `
 # 然后重启 DSH 桌面程序
 ```
 
-或用 DSH 桌面自带 CLI 装包：
+或用 DSH 桌面自带 CLI 装包（推荐，自动写 patch 块）：
 
 ```powershell
-& "<DSH 安装目录>\resources\runtime\cli\bin\dsh.cmd" plugin --profile desktop add dsh-notice-helper
+& "<DSH 安装目录>\resources\runtime\cli\bin\dsh.cmd" plugin --profile desktop add "<本仓库克隆路径>\packages\dsh-notice-helper"
 ```
+
+> `dsh plugin add` 接的是本地路径或 git 地址，裸包名会去 npm registry 找。
+> 要求 DSH 桌面版 ≥ 0.2.2-rc.x（宿主接口 `dsh-client-connection` / `dsh-host-webserver` 0.2.x）。
 
 ## 自检
 
