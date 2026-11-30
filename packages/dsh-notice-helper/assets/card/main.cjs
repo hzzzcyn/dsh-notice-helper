@@ -500,21 +500,75 @@ function primaryWorkArea() {
  * falls back to the primary display instead of guessing.
  */
 function workAreaFor(anchorRect) {
-  if (!anchorRect) return primaryWorkArea();
+  return placementFor(anchorRect).workArea;
+}
 
-  const verdict = checkAnchor(anchorRect, screenRects());
-  if (!verdict.ok) {
-    logError('anchor-offscreen', verdict.reason || 'rejected');
-    return primaryWorkArea();
+/**
+ * 0.11.0 D2: same decision as workAreaFor, but it also answers "which display
+ * did the card actually land on". The host cannot see Electron's display list
+ * (it runs under ELECTRON_RUN_AS_NODE), so this is the only honest source for
+ * /status: a card on the wrong monitor must name the monitor it used.
+ */
+function placementFor(anchorRect) {
+  let workArea = null;
+  let anchor = 'fallback';
+
+  if (anchorRect) {
+    const verdict = checkAnchor(anchorRect, screenRects());
+    if (!verdict.ok) {
+      logError('anchor-offscreen', verdict.reason || 'rejected');
+    } else {
+      try {
+        const display = screen.getDisplayMatching(anchorRect);
+        workArea = display?.workArea ?? null;
+        anchor = workArea ? 'ok' : 'fallback';
+      } catch (err) {
+        logError('getDisplayMatching', err);
+      }
+    }
   }
+  if (!workArea) workArea = primaryWorkArea();
 
+  let displayId = null;
+  let displayIndex = null;
+  let displayCount = null;
   try {
-    const display = screen.getDisplayMatching(anchorRect);
-    return display?.workArea ?? primaryWorkArea();
+    const displays = screen.getAllDisplays();
+    const list = Array.isArray(displays) ? displays : [];
+    displayCount = list.length;
+    const match = list.find((display) => {
+      const bounds = display?.workArea ?? display?.bounds;
+      return (
+        bounds &&
+        bounds.x === workArea.x &&
+        bounds.y === workArea.y &&
+        bounds.width === workArea.width &&
+        bounds.height === workArea.height
+      );
+    });
+    const chosen = match ?? screen.getPrimaryDisplay();
+    displayId = Number.isFinite(Number(chosen?.id)) ? Number(chosen.id) : null;
+    const index = list.findIndex((display) => display === chosen || (chosen?.id != null && display?.id === chosen.id));
+    displayIndex = index >= 0 ? index : null;
   } catch (err) {
-    logError('getDisplayMatching', err);
-    return primaryWorkArea();
+    logError('displayInfo', err);
   }
+
+  return {
+    workArea,
+    anchor,
+    displayId,
+    displayIndex,
+    displayCount,
+  };
+}
+
+/** 0.11.0 D2: one line the host folds into /status.card.lastCard.placed. */
+function writePlaced(placement) {
+  const area = placement.workArea;
+  writeLine(
+    `placed anchor=${placement.anchor} display=${placement.displayId ?? 'null'} index=${placement.displayIndex ?? 'null'} count=${placement.displayCount ?? 'null'} x=${area.x} y=${area.y} w=${area.width} h=${area.height}`,
+  );
 }
 
 /**
@@ -724,12 +778,14 @@ function showWarm(message) {
   }
 
   // Before the reveal: the first frame the user sees is already in place.
+  const placement = placementFor(anchorRect);
   try {
-    const point = placeCard(workAreaFor(anchorRect));
+    const point = placeCard(placement.workArea);
     mainWindow.setPosition(point.x, point.y, false);
   } catch (err) {
     logError('setPosition', err);
   }
+  writePlaced(placement);
 
   // A previous hover must not keep the new card open forever.
   hovering = false;

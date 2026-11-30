@@ -53,8 +53,22 @@ const THEMES = new Set(['dark', 'light', 'system']);
 // User card-theme override stored in config.card.theme. 'follow' keeps the
 // page-half probe; 'dark'/'light' force the card regardless of the DSH theme.
 const CARD_THEME_OVERRIDES = new Set(['dark', 'light']);
+// 0.11.0 D4: where the page-half theme probe got its answer. 'attr' means it
+// read the DSH body attribute, 'cache' means it fell back to the last theme it
+// did read, 'system' means it had nothing at all and the card follows Windows.
+const THEME_SOURCES = new Set(['attr', 'cache', 'system']);
 const MAX_PAGE_LOG = 10;
-const FALLBACK_VERSION = '0.10.0';
+// 0.11.0 D3: one real approval flow can make the pending set bounce (1 -> 0 ->
+// 1 -> 0) several times; every rising edge used to pop a fresh card. A second
+// attention for the same session inside this window updates the card in place
+// instead of showing another one.
+const MERGE_WINDOW_MS = 30_000;
+// 0.11.0 D2/D4: the page half reports window.screen so the card can land on the
+// display DSH is actually on when the native window probe is unavailable; the
+// ring below keeps the last 10 notifications with every decision attached, so a
+// wrong screen / wrong theme can be explained after the fact.
+const MAX_EVENTS = 10;
+const FALLBACK_VERSION = '0.11.0';
 
 /** Default body text when the page half sends no preview. */
 const KIND_BODY = {
@@ -268,6 +282,44 @@ function textField(value, maxChars) {
   return trimmed.length > maxChars ? trimmed.slice(0, maxChars) : trimmed;
 }
 
+function finiteNumber(value, fallback = null) {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+/**
+ * 0.11.0 D2: the page half's `window.screen` snapshot. Every geometry field must
+ * be a finite number and the work area must be non-empty, otherwise the whole
+ * view is discarded - a half-filled rectangle would anchor the card to (0,0).
+ */
+function parseView(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const availLeft = finiteNumber(value.availLeft);
+  const availTop = finiteNumber(value.availTop);
+  const availWidth = finiteNumber(value.availWidth);
+  const availHeight = finiteNumber(value.availHeight);
+  if (availLeft === null || availTop === null) return null;
+  if (availWidth === null || availHeight === null || availWidth <= 0 || availHeight <= 0) return null;
+  return {
+    availLeft,
+    availTop,
+    availWidth,
+    availHeight,
+    screenX: finiteNumber(value.screenX),
+    screenY: finiteNumber(value.screenY),
+    devicePixelRatio: finiteNumber(value.devicePixelRatio),
+  };
+}
+
+/**
+ * 0.11.0 D2: fold a page view into the anchor rectangle the card consumes. The
+ * page reports CSS pixels of the screen DSH lives on, so the work area is
+ * exactly what the card should treat as "right screen, bottom-right corner".
+ */
+function pageViewRect(view) {
+  if (!view) return null;
+  return { x: view.availLeft, y: view.availTop, width: view.availWidth, height: view.availHeight };
+}
+
 /** Validate the POST body; returns { payload } or { error }. */
 function parseEvent(raw) {
   const text = typeof raw === 'string' ? raw.trim() : '';
@@ -300,15 +352,10 @@ function parseEvent(raw) {
   const count = rawCount === null ? (event === 'clear' ? 0 : 1) : Math.max(0, Math.trunc(rawCount));
   const kind = typeof parsed.kind === 'string' && KINDS.has(parsed.kind) ? parsed.kind : undefined;
 
-  // 0.9.0: the completion edge carries a session id; the reason itself stays
-  // host-side (it comes from turn/end, which the page half cannot observe).
-  const completionFields =
-    event === 'complete'
-      ? {
-          sessionId: textField(parsed.sessionId, MAX_TITLE_CHARS),
-          reason: textField(parsed.reason, 64),
-        }
-      : {};
+  // 0.9.0: the completion edge carries a session id (handled below with every
+  // other event since 0.11.0); the reason stays host-side (it comes from
+  // turn/end, which the page half cannot observe).
+  const completionFields = event === 'complete' ? { reason: textField(parsed.reason, 64) } : {};
 
   return {
     payload: {
@@ -318,6 +365,14 @@ function parseEvent(raw) {
       title: textField(parsed.title, MAX_TITLE_CHARS),
       body: textField(parsed.body, MAX_BODY_CHARS),
       theme: normalizeTheme(parsed.theme),
+      // 0.11.0 D4: only the three documented provenances survive; an older
+      // client that sends no themeSource simply gets null.
+      themeSource:
+        typeof parsed.themeSource === 'string' && THEME_SOURCES.has(parsed.themeSource) ? parsed.themeSource : null,
+      // 0.11.0 D2/D3: screen snapshot for the fallback anchor and the session id
+      // the merge window is keyed by. Both are optional and old clients omit them.
+      view: parseView(parsed.view),
+      sessionId: textField(parsed.sessionId, MAX_TITLE_CHARS),
       ts,
       ...completionFields,
     },
@@ -452,6 +507,50 @@ function install(ctx) {
     log: [],
   };
 
+  // 0.11.0 D3: when a card was last really shown, per session. A second
+  // attention inside MERGE_WINDOW_MS updates that card instead of popping one.
+  const sessionCardAt = new Map();
+  const merges = { windowMs: MERGE_WINDOW_MS, count: 0, last: null };
+
+  // 0.11.0 D2/D4: last 10 notifications with every decision attached, so a
+  // wrong screen / wrong theme can be explained after the fact.
+  const events = [];
+  const noteEvent = (entry) => {
+    events.push({ at: Date.now(), display: null, displayIndex: null, ...entry });
+    if (events.length > MAX_EVENTS) events.splice(0, events.length - MAX_EVENTS);
+    return events[events.length - 1];
+  };
+
+  /**
+   * 0.11.0 D2: anchor priority is native window rect -> page view -> none.
+   * The page view is only a work area (the screen DSH is on), never window
+   * bounds, but it is enough to keep the card on the right monitor when the
+   * native probe is unavailable. checkAnchor stays in the card process.
+   */
+  const resolveAnchor = (payload, target) => {
+    let anchorRect = null;
+    let anchorSource = 'none';
+    try {
+      if (target?.hwnd) {
+        const bounds = presenter.windowBounds(target.hwnd);
+        anchorSource = typeof bounds?.source === 'string' ? bounds.source : 'none';
+        if (bounds.ok === true && bounds.rect) anchorRect = bounds.rect;
+        else anchorSource = 'none';
+      }
+    } catch (err) {
+      anchorSource = 'none';
+      history.lastError = presenter.noteError('windowBounds', err);
+    }
+    if (!anchorRect) {
+      const viewRect = pageViewRect(payload.view);
+      if (viewRect) {
+        anchorRect = viewRect;
+        anchorSource = 'page-view';
+      }
+    }
+    return { anchorRect, anchorSource };
+  };
+
   const recordPageReport = (payload) => {
     try {
       const entry = { ...payload.data, at: Date.now() };
@@ -584,6 +683,64 @@ function install(ctx) {
       cardStatus.electronError = presenter.noteError('cardStatus', err);
     }
 
+    // 0.11.0 D2: once the card process reports where it actually landed, backfill
+    // the matching event so a wrong-screen card names the display it used.
+    const placed = cardStatus?.lastCard?.placed ?? null;
+    const placedPid = cardStatus?.lastCard?.pid ?? null;
+    if (placed && placedPid !== null) {
+      for (let i = events.length - 1; i >= 0; i -= 1) {
+        if (events[i].cardPid === placedPid) {
+          events[i].display = placed.display ?? null;
+          events[i].displayIndex = placed.displayIndex ?? null;
+          events[i].displayCount = placed.displayCount ?? null;
+          events[i].workArea = placed.workArea ?? null;
+          events[i].anchor = placed.anchor ?? null;
+          break;
+        }
+      }
+    }
+
+    // 0.11.0 D5: "do not show while DSH is focused" needs both hwnds. Say out
+    // loud when it cannot work instead of letting a silent failure look like a
+    // config problem: this is a probe, not a config value.
+    const suppression = (() => {
+      const current = effectiveSettings(config.get());
+      if (current.suppressWhenFocused?.value !== true) {
+        return { available: false, enabled: false, reason: 'card.suppressWhenFocused=false', foregroundHwnd: null, targetHwnd: null };
+      }
+      const targetHwnd = session.target?.hwnd ?? null;
+      let foregroundHwnd = null;
+      if (native.available === true) {
+        try {
+          foregroundHwnd = presenter.foregroundWindow()?.hwnd ?? null;
+        } catch (err) {
+          return {
+            available: false,
+            enabled: true,
+            reason: `foregroundWindow threw: ${presenter.noteError('foregroundWindow', err)}`,
+            foregroundHwnd: null,
+            targetHwnd,
+          };
+        }
+      }
+      if (native.available !== true) {
+        return {
+          available: false,
+          enabled: true,
+          reason: `native backend unavailable: ${native.error ?? 'unknown'}`,
+          foregroundHwnd: null,
+          targetHwnd,
+        };
+      }
+      if (foregroundHwnd === null) {
+        return { available: false, enabled: true, reason: 'foreground window not resolved', foregroundHwnd: null, targetHwnd };
+      }
+      if (targetHwnd === null) {
+        return { available: false, enabled: true, reason: 'DSH window not resolved (no target hwnd)', foregroundHwnd, targetHwnd };
+      }
+      return { available: true, enabled: true, reason: null, foregroundHwnd, targetHwnd };
+    })();
+
     // Config provenance: path/dir/probe prove where values came from; effective
     // publishes the env-vs-config decision for every switch. The full catalog is
     // deliberately left to GET /config (it is long and changes rarely).
@@ -633,7 +790,9 @@ function install(ctx) {
       target: session.target,
       page: page.latest,
       pageLog: page.log,
-      card: cardStatus,
+      card: { ...cardStatus, suppression },
+      merges,
+      events,
       config: configStatus,
       lastEvent: history.lastEvent,
       lastFlash: session.lastFlash,
@@ -668,6 +827,87 @@ function install(ctx) {
     // A configured 'dark'/'light' overrides the page probe for this card only;
     // the resident card already on screen keeps the theme it launched with.
     const cardTheme = resolveCardTheme(payload.theme, stored.card.theme);
+    const sessionId = payload.sessionId ?? null;
+    const target = presenter.getState().target;
+    const { anchorRect, anchorSource } = resolveAnchor(payload, target);
+    const title = payload.title ?? target?.title ?? 'DeepSeek Harness';
+    const bodyText = payload.body ?? KIND_BODY[payload.kind] ?? KIND_BODY.other;
+    const cardFields = {
+      title,
+      body: bodyText,
+      kind: payload.kind ?? 'other',
+      count: payload.count,
+      hwnd: target?.hwnd ?? null,
+      anchorRect,
+      anchorSource,
+      ttlMs: current.ttlMs.value,
+      theme: cardTheme,
+      themeSource: payload.themeSource ?? null,
+    };
+
+    // 0.11.0 D3: one approval flow makes DSH's pending set bounce, so every
+    // rising edge used to pop another card. Inside the merge window the card on
+    // screen is updated in place (title/body/count, TTL restarts), and a card
+    // that already closed is NOT re-shown - both are recorded for /status.
+    if (sessionId) {
+      const shownAt = sessionCardAt.get(sessionId) ?? null;
+      const ageMs = shownAt === null ? null : Date.now() - shownAt;
+      if (ageMs !== null && ageMs < MERGE_WINDOW_MS) {
+        const at = Date.now();
+        const showing = typeof card.isShowing === 'function' ? card.isShowing() === true : false;
+        let update = { updated: false, reason: 'not-showing' };
+        if (showing) {
+          try {
+            update = card.update(cardFields);
+          } catch (err) {
+            history.lastError = presenter.noteError('card.update', err);
+            update = { updated: false, reason: 'update-threw' };
+          }
+        }
+        const reason = update.updated === true ? 'updated' : showing ? update.reason ?? 'update-failed' : 'card-closed';
+        merges.count += 1;
+        merges.last = { at, sessionId, reason, ageMs };
+        noteEvent({
+          event: 'attention',
+          theme: cardTheme,
+          themeSource: payload.themeSource ?? null,
+          anchorSource,
+          mode: update.mode ?? null,
+          merged: true,
+          reason,
+          sessionId,
+          cardPid: update.pid ?? null,
+        });
+        sendJson(res, 200, {
+          ok: true,
+          event: 'attention',
+          backend: 'none',
+          flash: false,
+          flashAction: 'skip',
+          flashSkipped: 'merged',
+          sound: 'silent',
+          soundOk: false,
+          soundSkipped: 'merged',
+          scenario,
+          target: presenter.getState().target,
+          card: {
+            spawned: false,
+            merged: true,
+            updated: update.updated === true,
+            reason,
+            anchorSource,
+            theme: cardTheme,
+            mode: update.mode ?? null,
+          },
+          returned: null,
+          warning: null,
+          merged: { windowMs: MERGE_WINDOW_MS, ageMs, reason },
+          at,
+        });
+        return;
+      }
+      if (shownAt !== null && ageMs !== null && ageMs >= MERGE_WINDOW_MS) sessionCardAt.delete(sessionId);
+    }
 
     let flash;
     const flashDisabled = current.flash.value !== true;
@@ -688,8 +928,6 @@ function install(ctx) {
         sound = { ok: false, mode: 'silent', error: presenter.noteError('playSound', err) };
       }
     }
-    const target = presenter.getState().target;
-
     let foregroundHwnd = null;
     try {
       const foreground = presenter.foregroundWindow();
@@ -698,43 +936,27 @@ function install(ctx) {
       history.lastError = presenter.noteError('foregroundWindow', err);
     }
 
-    // Where the anchor came from decides what a wrong-screen card means: 'rect'
-    // is the truth, 'normal-position' a minimized window, 'cached' a stale but
-    // usable rectangle, 'none' no anchor at all (the card falls back to the
-    // primary display). /status.card.lastCard.anchorSource carries this through.
-    let anchorRect = null;
-    let anchorSource = 'none';
-    try {
-      if (target?.hwnd) {
-        const bounds = presenter.windowBounds(target.hwnd);
-        anchorSource = typeof bounds?.source === 'string' ? bounds.source : 'none';
-        if (bounds.ok === true && bounds.rect) anchorRect = bounds.rect;
-        else anchorSource = 'none';
-      }
-    } catch (err) {
-      anchorSource = 'none';
-      history.lastError = presenter.noteError('windowBounds', err);
-    }
-
     let cardResult = { spawned: false, reason: 'card-error' };
     try {
-      cardResult = card.show(
-        {
-          title: payload.title ?? target?.title ?? 'DeepSeek Harness',
-          body: payload.body ?? KIND_BODY[payload.kind] ?? KIND_BODY.other,
-          kind: payload.kind ?? 'other',
-          count: payload.count,
-          hwnd: target?.hwnd ?? null,
-          anchorRect,
-          anchorSource,
-          ttlMs: current.ttlMs.value,
-          theme: cardTheme,
-        },
-        { targetHwnd: target?.hwnd ?? null, foregroundHwnd },
-      );
+      cardResult = card.show(cardFields, { targetHwnd: target?.hwnd ?? null, foregroundHwnd });
     } catch (err) {
       history.lastError = presenter.noteError('card', err);
     }
+
+    // 0.11.0 D3: only a card that really appeared opens the merge window.
+    const shown = cardResult?.spawned === true || cardResult?.warm === true;
+    if (sessionId && shown) sessionCardAt.set(sessionId, Date.now());
+    noteEvent({
+      event: 'attention',
+      theme: cardTheme,
+      themeSource: payload.themeSource ?? null,
+      anchorSource,
+      mode: cardResult?.warm === true ? 'warm' : cardResult?.spawned === true ? 'cold' : null,
+      merged: false,
+      reason: cardResult?.reason ?? null,
+      sessionId,
+      cardPid: cardResult?.pid ?? null,
+    });
 
     const ok = flash.ok === true;
     const body = {
@@ -750,9 +972,11 @@ function install(ctx) {
       target: presenter.getState().target,
       card: {
         spawned: cardResult?.spawned === true,
+        merged: false,
         reason: cardResult?.reason ?? null,
         anchorSource,
         theme: cardTheme,
+        mode: cardResult?.warm === true ? 'warm' : cardResult?.spawned === true ? 'cold' : null,
       },
       returned: flash.returned ?? null,
       warning: flash.warning ?? null,
@@ -877,19 +1101,7 @@ function install(ctx) {
       history.lastError = presenter.noteError('foregroundWindow', err);
     }
 
-    let anchorRect = null;
-    let anchorSource = 'none';
-    try {
-      if (target?.hwnd) {
-        const bounds = presenter.windowBounds(target.hwnd);
-        anchorSource = typeof bounds?.source === 'string' ? bounds.source : 'none';
-        if (bounds.ok === true && bounds.rect) anchorRect = bounds.rect;
-        else anchorSource = 'none';
-      }
-    } catch (err) {
-      anchorSource = 'none';
-      history.lastError = presenter.noteError('windowBounds', err);
-    }
+    const { anchorRect, anchorSource } = resolveAnchor(payload, target);
 
     let cardResult = { spawned: false, reason: 'card-error' };
     try {
@@ -905,12 +1117,25 @@ function install(ctx) {
           anchorSource,
           ttlMs: current.ttlMs.value,
           theme: cardTheme,
+          themeSource: payload.themeSource ?? null,
         },
         { targetHwnd: target?.hwnd ?? null, foregroundHwnd },
       );
     } catch (err) {
       history.lastError = presenter.noteError('card', err);
     }
+
+    noteEvent({
+      event: 'complete',
+      theme: cardTheme,
+      themeSource: payload.themeSource ?? null,
+      anchorSource,
+      mode: cardResult?.warm === true ? 'warm' : cardResult?.spawned === true ? 'cold' : null,
+      merged: false,
+      reason: cardResult?.reason ?? null,
+      sessionId,
+      cardPid: cardResult?.pid ?? null,
+    });
 
     const ok = flash.ok === true;
     lastCompletion = {
@@ -943,9 +1168,11 @@ function install(ctx) {
       target: presenter.getState().target,
       card: {
         spawned: cardResult?.spawned === true,
+        merged: false,
         reason: cardResult?.reason ?? null,
         anchorSource,
         theme: cardTheme,
+        mode: cardResult?.warm === true ? 'warm' : cardResult?.spawned === true ? 'cold' : null,
       },
       returned: flash.returned ?? null,
       warning: flash.warning ?? null,
@@ -963,6 +1190,10 @@ function install(ctx) {
     } catch (err) {
       history.lastError = presenter.noteError('card.close', err);
     }
+    // 0.11.0 D3: a clear does NOT reset the merge window. The bounce the user
+    // hit is exactly 1 -> 0 (clear) -> 1; wiping the timestamps here would let
+    // every bounce pop another card, which is the bug being fixed.
+    noteEvent({ event: 'clear', theme: null, themeSource: null, anchorSource: null, mode: null, merged: false, reason: 'clear', sessionId: null, cardPid: null });
     const ok = flash.ok === true;
     const body = {
       ok,

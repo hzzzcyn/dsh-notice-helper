@@ -128,6 +128,69 @@ function safeNumber(value) {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
+// --- 0.11.0 D1: koffi type handles are process-global -----------------------
+// This plugin is installed through a junction, so saving a source file makes the
+// DSH desktop host reload it inside the SAME process. koffi's type registry is
+// process-global and never reset, so a second build used to throw
+// "Duplicate type name 'DshNoticeFlashInfo'" and disabled the whole native
+// backend (flash, beep, sound, window picking). koffi itself is cached by
+// require(), therefore caching the registered handles on the koffi module
+// object survives a plugin reload while keeping one real handle per process.
+const KOFFI_TYPES = Symbol.for('dsh-notice-helper.koffi.types');
+const FLASH_STRUCT_NAME = 'DshNoticeFlashInfo';
+const ENUM_PROC_NAME = 'EnumWindowsProc';
+const ENUM_PROC_SIGNATURE = `bool ${ENUM_PROC_NAME}(intptr_t hwnd, intptr_t lParam)`;
+
+function isDuplicateTypeName(err) {
+  return /duplicate type name/i.test(errText(err));
+}
+
+/** Per-koffi-module handle cache; created once, reused by every later build. */
+function koffiTypeCache(koffi) {
+  let cache = null;
+  try {
+    cache = koffi[KOFFI_TYPES] ?? null;
+  } catch {
+    cache = null;
+  }
+  if (!cache || typeof cache !== 'object') {
+    cache = { flashStruct: null, flashSize: 0, enumProc: null, builds: 0, source: 'fresh' };
+    try {
+      Object.defineProperty(koffi, KOFFI_TYPES, {
+        value: cache,
+        enumerable: false,
+        configurable: true,
+        writable: true,
+      });
+    } catch {
+      // Frozen module: the name is already taken, so every build recovers the
+      // real handle through koffi.type() below instead of re-registering.
+    }
+  }
+  if (typeof cache.builds !== 'number') cache.builds = 0;
+  return cache;
+}
+
+/**
+ * Recover an already-registered type by name. Never guess a pointer type: the
+ * FlashWindowEx argument must be the exact struct instance koffi knows, so a
+ * failure here is raised (createPresenter reports it) rather than swallowed.
+ */
+function recoverKoffiType(koffi, name, signature, cause) {
+  for (const spec of [name, signature]) {
+    if (typeof spec !== 'string' || spec.length === 0) continue;
+    try {
+      if (typeof koffi.type === 'function') {
+        const found = koffi.type(spec);
+        if (found) return found;
+      }
+    } catch {
+      // try the next spelling; the real failure is reported below
+    }
+  }
+  throw new Error(`${errText(cause)} (reuse failed: koffi.type('${name}') did not return the registered type)`);
+}
+
 function decodeUtf16(buffer) {
   try {
     return buffer.toString('utf16le').replace(/\u0000+$/u, '');
@@ -209,17 +272,51 @@ function buildNativeBackend(koffi, koffiPath) {
 
   // Unique type name: koffi type names are process-global and other plugins may
   // already have registered their own types.
-  const FlashInfo = koffi.struct('DshNoticeFlashInfo', {
-    cbSize: 'uint32',
-    hwnd: 'intptr_t',
-    dwFlags: 'uint32',
-    uCount: 'uint32',
-    dwTimeout: 'uint32',
-  });
-  const FlashWindowEx = user32.func('bool __stdcall FlashWindowEx(DshNoticeFlashInfo *pfwi)');
-  const EnumProc = koffi.proto('bool EnumWindowsProc(intptr_t hwnd, intptr_t lParam)');
+  //
+  // D1: reuse the handles cached on the koffi module when a previous build in
+  // this process already registered them; recover them by name when the cache
+  // is gone but the registry still holds the name.
+  const types = koffiTypeCache(koffi);
+  types.builds += 1;
+  let typeSource = 'reused';
 
-  const flashInfoSize = koffi.sizeof(FlashInfo);
+  let FlashInfo = types.flashStruct;
+  if (!FlashInfo) {
+    try {
+      FlashInfo = koffi.struct(FLASH_STRUCT_NAME, {
+        cbSize: 'uint32',
+        hwnd: 'intptr_t',
+        dwFlags: 'uint32',
+        uCount: 'uint32',
+        dwTimeout: 'uint32',
+      });
+      typeSource = 'fresh';
+    } catch (err) {
+      if (!isDuplicateTypeName(err)) throw err;
+      FlashInfo = recoverKoffiType(koffi, FLASH_STRUCT_NAME, FLASH_STRUCT_NAME, err);
+      typeSource = 'recovered';
+    }
+    types.flashStruct = FlashInfo;
+  }
+
+  const FlashWindowEx = user32.func('bool __stdcall FlashWindowEx(DshNoticeFlashInfo *pfwi)');
+
+  let EnumProc = types.enumProc;
+  if (!EnumProc) {
+    try {
+      EnumProc = koffi.proto(ENUM_PROC_SIGNATURE);
+      if (typeSource === 'reused') typeSource = 'fresh';
+    } catch (err) {
+      if (!isDuplicateTypeName(err)) throw err;
+      EnumProc = recoverKoffiType(koffi, ENUM_PROC_NAME, ENUM_PROC_SIGNATURE, err);
+      typeSource = 'recovered';
+    }
+    types.enumProc = EnumProc;
+  }
+
+  const flashInfoSize = types.flashSize > 0 ? types.flashSize : koffi.sizeof(FlashInfo);
+  types.flashSize = flashInfoSize;
+  types.source = typeSource;
 
   function lastErrno() {
     try {
@@ -574,6 +671,10 @@ function buildNativeBackend(koffi, koffiPath) {
   return {
     koffiPath,
     structSize: flashInfoSize,
+    // D1 diagnostics: how the koffi handles came to exist, and how many builds
+    // this process has done (a hot reload increments `builds` without breaking).
+    typeSource,
+    builds: types.builds,
     enumWindows,
     flash,
     beep,
@@ -718,6 +819,10 @@ export function createPresenter({ log = () => {}, electronLoader, koffiLoader, s
       available: backend !== null,
       koffiPath: backend !== null ? nativeKoffiPath : null,
       error: backend === null ? nativeError || 'koffi-unavailable' : null,
+      // D1: `fresh` = registered now, `reused` = cached on the koffi module,
+      // `recovered` = registry already held the name and koffi.type() found it.
+      typeSource: backend !== null ? backend.typeSource : null,
+      builds: backend !== null ? backend.builds : null,
     };
   }
 

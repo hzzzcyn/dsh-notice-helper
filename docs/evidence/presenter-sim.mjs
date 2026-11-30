@@ -93,7 +93,13 @@ function makeKoffiLoader(opts = {}) {
     kernel32Loads: 0,
     placementCalls: 0,
     foreground: [],
+    // 0.11.0 D1: koffi's type registry lives for the whole process, so the stub
+    // has to keep registrations across presenters and refuse a second one.
+    registrations: 0,
+    duplicateThrows: 0,
   };
+  // Shared across every presenter built from this loader, like the real module.
+  const registry = opts.registry ?? { types: new Map() };
   const byHwnd = (hwnd) => windows.find((win) => win.hwnd === hwnd) ?? {};
   const VIRTUAL = opts.virtualScreen ?? { x: 0, y: 0, width: 3840, height: 1080 };
   // Mutable: SetForegroundWindow/SwitchToThisWindow succeed or fail *and* move
@@ -263,6 +269,16 @@ function makeKoffiLoader(opts = {}) {
     },
   };
 
+  const registerType = (name, value, alias) => {
+    if (registry.types.has(name)) {
+      calls.duplicateThrows += 1;
+      throw new Error(`Duplicate type name '${name}'`);
+    }
+    registry.types.set(name, value);
+    if (alias) registry.types.set(alias, value);
+    return value;
+  };
+
   const koffi = {
     load(target) {
       calls.loads += 1;
@@ -277,14 +293,21 @@ function makeKoffiLoader(opts = {}) {
     },
     struct(name, fields) {
       calls.struct = { name, fields };
-      return { name, fields };
+      calls.registrations += 1;
+      return registerType(name, { kind: 'struct', name, fields });
     },
     sizeof() {
       return 32;
     },
     proto(signature) {
       calls.proto = signature;
-      return {};
+      calls.registrations += 1;
+      const name = /(\w+)\s*\(/.exec(String(signature))?.[1] ?? String(signature);
+      return registerType(name, { kind: 'proto', name, signature }, String(signature));
+    },
+    // koffi.type() looks a name (or a full signature) back up in the registry.
+    type(spec) {
+      return registry.types.get(String(spec)) ?? null;
     },
     pointer(type) {
       return { type };
@@ -305,7 +328,7 @@ function makeKoffiLoader(opts = {}) {
     if (opts.loadError) throw new Error(opts.loadError);
     return koffi;
   };
-  return { loader, calls };
+  return { loader, calls, koffi, registry };
 }
 
 const DSH_WINDOW = (hwnd = 987086) => ({
@@ -887,6 +910,101 @@ const DSH_WINDOW = (hwnd = 987086) => ({
   const p = createPresenter({ electronLoader: electronMissing, koffiLoader: loader });
   const bounds = p.windowBounds(715);
   check('minimized: IsIconic throwing falls back to the plain rect', bounds.ok === true && bounds.source === 'rect', JSON.stringify(bounds));
+}
+
+// --- D1: koffi type registration is idempotent inside one process -----------
+{
+  // Saving lib/presenter.js behind the junction reloads the plugin inside the
+  // same DSH process, but koffi keeps the type names it already declared.
+  // Re-registering them throws "Duplicate type name" and used to kill
+  // flash/beep/window-picking until DSH restarted.
+  const shared = makeKoffiLoader({ windows: [DSH_WINDOW(4242)], foregroundHwnd: 4242 });
+
+  const first = createPresenter({ electronLoader: electronMissing, koffiLoader: shared.loader });
+  const firstNative = first.nativeStatus();
+  const firstFlash = await first.flash(true);
+  const firstSound = first.playBeep();
+  check(
+    'D1: first presenter registers the types fresh and flashes/beeps',
+    firstNative.available === true && firstNative.typeSource === 'fresh' && firstNative.builds === 1 &&
+      firstFlash.ok === true && firstFlash.backend === 'native' &&
+      firstSound.mode === 'native' && firstSound.ok === true,
+    JSON.stringify({ native: firstNative, flash: firstFlash, sound: firstSound }),
+  );
+
+  // Second presenter on the same koffi module: the Symbol.for() cache hands
+  // back the handles, so no second struct()/proto() call reaches koffi at all.
+  const second = createPresenter({ electronLoader: electronMissing, koffiLoader: shared.loader });
+  const secondNative = second.nativeStatus();
+  const secondFlash = await second.flash(true);
+  const secondSound = second.playBeep();
+  check(
+    'D1: second presenter reuses the cached handles (no duplicate type name)',
+    secondNative.available === true && secondNative.typeSource === 'reused' && secondNative.builds === 2 &&
+      shared.calls.registrations === 2 && shared.calls.duplicateThrows === 0,
+    JSON.stringify({
+      native: secondNative,
+      registrations: shared.calls.registrations,
+      duplicateThrows: shared.calls.duplicateThrows,
+    }),
+  );
+  check(
+    'D1: flash and sound still work on the second native backend',
+    secondFlash.ok === true && secondFlash.backend === 'native' &&
+      secondSound.mode === 'native' && secondSound.ok === true &&
+      shared.calls.flashes.length === 2 && shared.calls.beeps.length === 2,
+    JSON.stringify({ flashes: shared.calls.flashes.length, beeps: shared.calls.beeps.length }),
+  );
+
+  // Hard case: the registry still holds both names (a 0.10.x build already ran,
+  // or this copy was reloaded from another URL) while the handle cache is gone.
+  // Both registrations throw duplicate and both must recover via koffi.type().
+  delete shared.koffi[Symbol.for('dsh-notice-helper.koffi.types')];
+  const third = createPresenter({ electronLoader: electronMissing, koffiLoader: shared.loader });
+  const thirdNative = third.nativeStatus();
+  const thirdFlash = await third.flash(true);
+  const thirdSound = third.playBeep();
+  check(
+    'D1: duplicate registrations recover through koffi.type()',
+    thirdNative.available === true && thirdNative.typeSource === 'recovered' &&
+      shared.calls.duplicateThrows === 2,
+    JSON.stringify({ native: thirdNative, duplicateThrows: shared.calls.duplicateThrows }),
+  );
+  check(
+    'D1: the recovered backend still flashes and beeps',
+    thirdFlash.ok === true && thirdFlash.backend === 'native' &&
+      thirdSound.mode === 'native' && thirdSound.ok === true,
+    JSON.stringify({ flash: thirdFlash, sound: thirdSound }),
+  );
+
+  // Worst case: duplicate and no way to look the type back up. This must
+  // degrade to "native unavailable" with the real reason, never throw out of
+  // createPresenter (flash then reports the miss instead of crashing).
+  const stale = makeKoffiLoader({ windows: [DSH_WINDOW(4242)] });
+  stale.registry.types.set('DshNoticeFlashInfo', { kind: 'struct' });
+  stale.registry.types.set('EnumWindowsProc', { kind: 'proto' });
+  stale.koffi.type = () => null;
+  let fourthThrew = false;
+  let fourth = null;
+  try {
+    fourth = createPresenter({ electronLoader: electronMissing, koffiLoader: stale.loader });
+  } catch {
+    fourthThrew = true;
+  }
+  const fourthNative = fourth ? fourth.nativeStatus() : null;
+  check(
+    'D1: an unrecoverable duplicate degrades to unavailable instead of throwing',
+    fourthThrew === false && fourthNative?.available === false &&
+      /Duplicate type name/.test(String(fourthNative?.error)) &&
+      /reuse failed/.test(String(fourthNative?.error)),
+    JSON.stringify({ threw: fourthThrew, native: fourthNative }),
+  );
+  const fourthFlash = fourth ? await fourth.flash(true) : { ok: null };
+  check(
+    'D1: no native backend -> flash reports a failure, no throw',
+    fourthFlash.ok === false,
+    JSON.stringify(fourthFlash),
+  );
 }
 
 const failed = results.filter((r) => !r.ok);

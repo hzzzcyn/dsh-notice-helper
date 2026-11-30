@@ -398,11 +398,14 @@ window.__ModuleLoader__.load({
         for (const id of current) {
           if (known.has(id)) continue;
           known.add(id);
+          const info = detectThemeInfo();
           send({
             event: 'complete',
             sessionId: id,
             title: resolveTitle(ctx, id),
-            theme: detectTheme(),
+            theme: info.theme,
+            themeSource: info.source,
+            view: viewInfo(),
             ts: Date.now(),
           });
         }
@@ -622,13 +625,19 @@ window.__ModuleLoader__.load({
     }
 
     function sendAttention(ctx, item, count) {
+      var info = detectThemeInfo();
       send({
         event: 'attention',
         count,
         kind: item.kind,
+        // 0.11.0 D3: the host merges repeats per session; it needs the id.
+        sessionId: item.sessionId ?? null,
         title: resolveTitle(ctx, item.sessionId),
         body: bodyFor(item.kind, count),
-        theme: detectTheme(),
+        theme: info.theme,
+        themeSource: info.source,
+        // 0.11.0 D2: page-side screen facts for the fallback anchor.
+        view: viewInfo(),
         ts: Date.now(),
       });
     }
@@ -636,23 +645,82 @@ window.__ModuleLoader__.load({
     // DSH's own dark theme lives on `body[data-ds-dark-theme]` (verified in the
     // host asar, design-platform.css). Reading that attribute is the whole
     // contract: the card follows DSH, not the Windows setting, which is why 0.6.0
-    // drew a white card on a dark app. 'light' whenever the attribute is absent,
-    // and 'system' when there is no DOM at all (host-side tests, SSR) - then the
-    // card keeps following Windows as before.
+    // drew a white card on a dark app.
+    //
+    // 0.11.0 D4: a failed read used to mean 'light', which drew a white card on a
+    // dark app (the user saw "one white, one matching"). The last theme read from
+    // the DOM is remembered for the lifetime of this page module, so a transient
+    // miss reuses it (`source:'cache'`); only a first-ever miss falls back to
+    // 'system' (`source:'system'`), where the card follows Windows as before.
     var THEME_ATTR = 'data-ds-dark-theme';
+    var lastDetectedTheme = null;
 
-    function detectTheme() {
+    /** @returns {{theme: 'dark'|'light'|'system', source: 'attr'|'cache'|'system'}} */
+    function detectThemeInfo() {
+      var read = null;
       try {
         var doc = typeof document === 'undefined' ? null : document;
-        if (!doc) return 'system';
-        var body = doc.body;
-        if (!body) return 'system';
-        if (typeof body.hasAttribute === 'function') return body.hasAttribute(THEME_ATTR) ? 'dark' : 'light';
-        if (typeof body.getAttribute === 'function') return body.getAttribute(THEME_ATTR) === null ? 'light' : 'dark';
-        return 'system';
+        var body = doc ? doc.body : null;
+        if (body) {
+          if (typeof body.hasAttribute === 'function') {
+            read = body.hasAttribute(THEME_ATTR) ? 'dark' : 'light';
+          } else if (typeof body.getAttribute === 'function') {
+            read = body.getAttribute(THEME_ATTR) === null ? 'light' : 'dark';
+          }
+        }
       } catch (err) {
-        return 'system';
+        read = null;
       }
+      if (read === 'dark' || read === 'light') {
+        lastDetectedTheme = read;
+        return { theme: read, source: 'attr' };
+      }
+      if (lastDetectedTheme) return { theme: lastDetectedTheme, source: 'cache' };
+      return { theme: 'system', source: 'system' };
+    }
+
+    function detectTheme() {
+      return detectThemeInfo().theme;
+    }
+
+    /** Offline checks only: forget the cached theme (a fresh page starts cold). */
+    function resetThemeCache() {
+      lastDetectedTheme = null;
+    }
+
+    /**
+     * 0.11.0 D2: the screen the page is actually on. The host's native window
+     * probe is the first choice, but when koffi is unavailable (or the window is
+     * minimized to a sentinel rect) this is the only honest anchor left - it
+     * keeps the card off the primary screen. Every field is validated: a partial
+     * or nonsense answer is reported as null, never as a made-up rectangle.
+     */
+    function viewInfo() {
+      try {
+        var scr = typeof window === 'undefined' ? null : window.screen;
+        if (!scr) return null;
+        var availLeft = finiteOrNull(scr.availLeft);
+        var availTop = finiteOrNull(scr.availTop);
+        var availWidth = finiteOrNull(scr.availWidth);
+        var availHeight = finiteOrNull(scr.availHeight);
+        if (availLeft === null || availTop === null) return null;
+        if (availWidth === null || availWidth <= 0 || availHeight === null || availHeight <= 0) return null;
+        return {
+          availLeft: availLeft,
+          availTop: availTop,
+          availWidth: availWidth,
+          availHeight: availHeight,
+          screenX: finiteOrNull(window.screenX),
+          screenY: finiteOrNull(window.screenY),
+          devicePixelRatio: finiteOrNull(window.devicePixelRatio),
+        };
+      } catch (err) {
+        return null;
+      }
+    }
+
+    function finiteOrNull(value) {
+      return typeof value === 'number' && isFinite(value) ? value : null;
     }
 
     function bodyFor(kind, count) {
@@ -2052,6 +2120,12 @@ window.__ModuleLoader__.load({
       // 'system' when there is no document. Exposed so client-sim can drive all
       // three branches without a DOM.
       detectTheme,
+      // 0.11.0 D4: the same probe plus where the answer came from, and a reset
+      // for the process-wide cache so a check can start from a cold page.
+      detectThemeInfo,
+      resetThemeCache,
+      // 0.11.0 D2: page-side screen facts for the host's fallback anchor.
+      viewInfo,
       THEME_ATTR,
       // 0.8.2: pure SVG descriptor + component factory for the nav icon, so
       // settings-sim can prove the size/currentColor contract without a DOM.

@@ -225,55 +225,177 @@ check(
   JSON.stringify(hostileReports.map((entry) => entry.data?.stage)),
 );
 
-// --- case 4: theme detection (0.7.0) ---------------------------------------
+// --- case 4: theme source chain + view geometry (0.11.0 D4/D2) -------------
 {
-  const { detectTheme, THEME_ATTR } = captured.factory(() => {
+  const test = captured.factory(() => {
     throw new Error('client half must not require() anything');
   }).__test;
+  const { detectTheme, detectThemeInfo, resetThemeCache, viewInfo, THEME_ATTR } = test;
 
   check('theme: attribute name is the DSH dark-theme token', THEME_ATTR === 'data-ds-dark-theme', String(THEME_ATTR));
-  check('theme: no document -> system', detectTheme() === 'system', String(detectTheme()));
+
+  // 0.11.0 D4: {theme, source} is the contract. `attr` = read from the DOM now,
+  // `cache` = the last successful read (a re-rendered/blank body keeps it),
+  // `system` = nothing to go on, so let the card follow the OS.
+  resetThemeCache();
+  delete globalThis.document;
+  const firstMiss = detectThemeInfo();
+  check(
+    'theme: first miss (no document) -> system/system',
+    firstMiss.theme === 'system' && firstMiss.source === 'system',
+    JSON.stringify(firstMiss),
+  );
 
   const withBody = (body) => {
     globalThis.document = { body };
-    return detectTheme();
+    return detectThemeInfo();
   };
   const darkBody = { hasAttribute: (name) => name === 'data-ds-dark-theme' };
   const lightBody = { hasAttribute: () => false };
-  check('theme: body carrying the token -> dark', withBody(darkBody) === 'dark', String(withBody(darkBody)));
-  check('theme: body without the token -> light', withBody(lightBody) === 'light', String(withBody(lightBody)));
-  check('theme: document without body -> system', withBody(null) === 'system', String(withBody(null)));
+  const throwingBody = {
+    hasAttribute() {
+      throw new Error('detached');
+    },
+  };
+  const dark = withBody(darkBody);
+  check('theme: body carrying the token -> dark/attr', dark.theme === 'dark' && dark.source === 'attr', JSON.stringify(dark));
+  const light = withBody(lightBody);
+  check('theme: body without the token -> light/attr', light.theme === 'light' && light.source === 'attr', JSON.stringify(light));
+  const cachedMiss = withBody(null);
+  check(
+    'theme: after a successful read, a miss -> light/cache',
+    cachedMiss.theme === 'light' && cachedMiss.source === 'cache',
+    JSON.stringify(cachedMiss),
+  );
+  const cachedThrow = withBody(throwingBody);
+  check(
+    'theme: a throwing DOM read after a hit -> light/cache',
+    cachedThrow.theme === 'light' && cachedThrow.source === 'cache',
+    JSON.stringify(cachedThrow),
+  );
+  resetThemeCache();
+  const freshThrow = withBody(throwingBody);
+  check(
+    'theme: a throwing DOM read with no cache -> system/system',
+    freshThrow.theme === 'system' && freshThrow.source === 'system',
+    JSON.stringify(freshThrow),
+  );
+  const fallback = withBody({ getAttribute: (name) => (name === 'data-ds-dark-theme' ? '' : null) });
   check(
     'theme: getAttribute fallback when hasAttribute is missing',
-    withBody({ getAttribute: (name) => (name === 'data-ds-dark-theme' ? '' : null) }) === 'dark',
-    String(withBody({ getAttribute: () => '' })),
+    fallback.theme === 'dark' && fallback.source === 'attr',
+    JSON.stringify(fallback),
+  );
+  resetThemeCache();
+  const resetMiss = withBody(null);
+  check(
+    'theme: resetThemeCache() drops the cached theme (body-less document -> system/system)',
+    resetMiss.theme === 'system' && resetMiss.source === 'system',
+    JSON.stringify(resetMiss),
+  );
+  check('theme: detectTheme still returns just the theme name', detectTheme() === 'system', String(detectTheme()));
+
+  // 0.11.0 D2/D4: the client describes the renderer's screen work area so the
+  // router can anchor a page card without native window bounds. Anything it
+  // cannot state honestly stays null instead of a guessed rectangle.
+  const viewNone = viewInfo();
+  check('view: no window.screen -> null', viewNone === null, JSON.stringify(viewNone));
+  globalThis.window.screen = { availLeft: -1920, availTop: 0, availWidth: 1920, availHeight: 1040 };
+  globalThis.window.screenX = -1600;
+  globalThis.window.screenY = 40;
+  globalThis.window.devicePixelRatio = 1.5;
+  const view = viewInfo();
+  check(
+    'view: work-area rect is reported',
+    view?.availLeft === -1920 && view?.availTop === 0 && view?.availWidth === 1920 && view?.availHeight === 1040,
+    JSON.stringify(view),
   );
   check(
-    'theme: a throwing DOM read degrades to system',
-    withBody({
-      hasAttribute() {
-        throw new Error('detached');
-      },
-    }) === 'system',
-    'threw',
+    'view: window offset and dpr come along',
+    view?.screenX === -1600 && view?.screenY === 40 && view?.devicePixelRatio === 1.5,
+    JSON.stringify(view),
   );
-  delete globalThis.document;
+  globalThis.window.screen = { availLeft: 0, availTop: 0, availWidth: 0, availHeight: 1080 };
+  check('view: zero width is rejected, not repaired', viewInfo() === null, JSON.stringify(viewInfo()));
+  globalThis.window.screen = { availLeft: 0, availTop: 0, availWidth: 1920 };
+  check('view: missing height is rejected', viewInfo() === null, JSON.stringify(viewInfo()));
+  globalThis.window.screen = { availLeft: 0, availTop: 0, availWidth: 1920, availHeight: 1080 };
+  delete globalThis.window.screenX;
+  delete globalThis.window.screenY;
+  delete globalThis.window.devicePixelRatio;
+  const bare = viewInfo();
+  check(
+    'view: unknown screenX/dpr stay null (never 0)',
+    bare?.screenX === null && bare?.screenY === null && bare?.devicePixelRatio === null,
+    JSON.stringify(bare),
+  );
 
-  // The attention payload must carry whatever detectTheme() reports.
-  const store = makeStore(() => [
-    { id: 's1', title: 'A', pendingInteraction: { type: 'approval' } },
-  ]);
+  // Attention only fires on a *newly added* pending item (the snapshot at
+  // install time is the baseline), so start idle and add one, then wait out
+  // DEBOUNCE_MS. The payload must carry both the resolved theme source and the
+  // view the router can anchor to.
+  // Older cases already posted attention events; pick this session's own one.
+  const attentionBody = (sessionId) =>
+    realCalls()
+      .filter((entry) => eventOf(entry) === 'attention')
+      .map((entry) => JSON.parse(entry.options.body))
+      .filter((parsed) => parsed.sessionId === sessionId)
+      .pop() ?? {};
+
+  resetThemeCache();
+  globalThis.document = { body: lightBody };
+  globalThis.window.screen = { availLeft: 0, availTop: 0, availWidth: 2560, availHeight: 1400 };
+  let s1State = { byId: { base: { id: 'base', title: 'idle' } } };
+  const store = makeStore(() => s1State);
   const dispose = apply({
-    sessions: { list: () => store.getSnapshot() },
+    sessions: { list: store },
     on: () => () => {},
     log: () => {},
   });
-  await sleep(60);
+  s1State = { byId: { ...s1State.byId, s1: { id: 's1', title: 'A', pendingInteraction: 'approval' } } };
+  store.emit();
+  await sleep(420);
   dispose();
-  const attention = realCalls().find((entry) => eventOf(entry) === 'attention');
-  const body = attention ? JSON.parse(attention.options.body) : {};
-  check('theme: attention payload carries a whitelisted theme', ['dark', 'light', 'system'].includes(body.theme), JSON.stringify(body.theme));
-  check('theme: without document the payload says system', body.theme === 'system', JSON.stringify(body.theme));
+  const body = attentionBody('s1');
+  check(
+    'theme: attention payload carries theme + themeSource=attr',
+    body.theme === 'light' && body.themeSource === 'attr',
+    JSON.stringify({ theme: body.theme, themeSource: body.themeSource }),
+  );
+  check(
+    'view: attention payload carries the work-area view',
+    body.view?.availWidth === 2560 && body.view?.availHeight === 1400,
+    JSON.stringify(body.view),
+  );
+
+  // A fresh page load (new module instance, empty theme cache) with no DOM at
+  // all: that client must say system/system rather than the other instance's
+  // cached light. `resetThemeCache` only clears its own module instance, so a
+  // second factory call is the honest way to model a new renderer.
+  const cold = captured.factory(() => {
+    throw new Error('client half must not require() anything');
+  });
+  cold.__test.resetThemeCache();
+  delete globalThis.document;
+  delete globalThis.window.screen;
+  let s2State = { byId: { base: { id: 'base', title: 'idle' } } };
+  const store2 = makeStore(() => s2State);
+  const dispose2 = cold.apply({
+    sessions: { list: store2 },
+    on: () => () => {},
+    log: () => {},
+  });
+  s2State = { byId: { ...s2State.byId, s2: { id: 's2', title: 'B', pendingInteraction: 'approval' } } };
+  store2.emit();
+  await sleep(420);
+  dispose2();
+  const body2 = attentionBody('s2');
+  check(
+    'theme: no document at all -> payload system/system',
+    body2.theme === 'system' && body2.themeSource === 'system',
+    JSON.stringify({ theme: body2.theme, themeSource: body2.themeSource }),
+  );
+  check('view: no window.screen at all -> payload view null', body2.view === null, JSON.stringify(body2.view));
 }
 
 // --- case 5: card.prewarm switch helpers (0.8.0) ----------------------------

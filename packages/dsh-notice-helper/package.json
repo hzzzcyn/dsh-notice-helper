@@ -1,6 +1,6 @@
 {
   "name": "dsh-notice-helper",
-  "version": "0.10.0",
+  "version": "0.11.0",
   "description": "当 DeepSeek Harness 桌面版出现「有待我确认」或主任务完成时：任务栏闪烁 + 提示音 + 右下角置顶卡片。页面半只读观察待确认集合与完成绿点，宿主半优先 Electron flashFrame、回落 koffi/user32 FlashWindowEx + MessageBeep；任务完成按 turn/end 判定成败（子任务静默）；卡片由宿主 spawn 本机 electron.exe 独立窗口渲染（8 秒自收、主题三选一、预热常驻）；不落地 exe、不开额外端口。",
   "repository": {
     "type": "git",

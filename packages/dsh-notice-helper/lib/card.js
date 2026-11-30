@@ -42,6 +42,7 @@ const CARD_MAIN = fileURLToPath(new URL('../assets/card/main.cjs', import.meta.u
 const KINDS = new Set(['approval', 'question', 'plan-review', 'other']);
 /** Theme values the card process understands; 'system' follows the Windows setting. */
 const THEMES = new Set(['dark', 'light', 'system']);
+const THEME_SOURCES = new Set(['attr', 'cache', 'system']);
 const MIN_TTL_MS = 1000;
 const MAX_TTL_MS = 60_000;
 
@@ -197,6 +198,40 @@ export function shouldSuppressCard({
 }
 
 /**
+ * 0.11.0 D2: parse the card process's `placed ...` line into the diagnostics
+ * /status shows. The line is what the Electron side actually measured
+ * (`screen.getDisplayMatching`), not what the host asked for, so a wrong-screen
+ * card can be explained after the fact. Returns null for any other line.
+ */
+export function parsePlacementLine(line) {
+  if (typeof line !== 'string' || !/^placed(?:\s|$)/.test(line)) return null;
+  const tokens = parseTokens(line.slice('placed'.length));
+  const num = (value) => {
+    const parsed = Number(value);
+    return Number.isFinite(parsed) ? parsed : null;
+  };
+  return {
+    anchor: typeof tokens.anchor === 'string' ? tokens.anchor : null,
+    display: num(tokens.display),
+    displayIndex: num(tokens.index),
+    displayCount: num(tokens.count),
+    workArea: {
+      x: num(tokens.x),
+      y: num(tokens.y),
+      width: num(tokens.w),
+      height: num(tokens.h),
+    },
+  };
+}
+
+/** 0.11.0 D3: `hidden reason=<ttl|clear|click>` from a warm card. */
+export function parseHiddenLine(line) {
+  if (typeof line !== 'string' || !/^hidden(?:\s|$)/.test(line)) return null;
+  const tokens = parseTokens(line.slice('hidden'.length));
+  return { reason: typeof tokens.reason === 'string' ? tokens.reason : 'unknown', at: null };
+}
+
+/**
  * Create the card controller.
  *
  * @param {{
@@ -278,8 +313,13 @@ export function createCard(options = {}) {
   }
 
   function failure(reason, spawnedAt = now()) {
-    lastCard = { spawnedAt, readyAt: null, coldMs: null, alive: false, pid: null, reason };
+    lastCard = { spawnedAt, readyAt: null, coldMs: null, alive: false, pid: null, reason, visible: false };
     return { spawned: false, reason };
+  }
+
+  /** True while a card the user can see is on screen (0.11.0 D3 merge gate). */
+  function isShowing() {
+    return Boolean(lastCard && lastCard.visible === true);
   }
 
   function handleLine(line, record, payload) {
@@ -300,6 +340,13 @@ export function createCard(options = {}) {
           ...(readyLine.timing ? { timing: readyLine.timing } : {}),
         };
       }
+      return;
+    }
+
+    // 0.11.0 D2: what the card process measured for this show.
+    const placed = parsePlacementLine(line);
+    if (placed) {
+      if (lastCard && lastCard.pid === record.pid) lastCard = { ...lastCard, placed };
       return;
     }
 
@@ -344,7 +391,12 @@ export function createCard(options = {}) {
       return;
     }
 
-    if (line.startsWith('closed:')) return; // normal shutdown echo, already tracked
+    if (line.startsWith('closed:')) {
+      // Normal shutdown echo: the window is gone, so a later attention for the
+      // same session must not be merged into it (D3 'card-closed').
+      if (lastCard && lastCard.pid === record.pid) lastCard = { ...lastCard, visible: false };
+      return;
+    }
   }
 
   /**
@@ -359,6 +411,20 @@ export function createCard(options = {}) {
 
     if (/^ready(?:\s|$)/.test(line)) {
       record.ready = true;
+      return;
+    }
+
+    const placed = parsePlacementLine(line);
+    if (placed) {
+      if (lastCard && lastCard.pid === record.pid) lastCard = { ...lastCard, placed };
+      return;
+    }
+
+    const hidden = parseHiddenLine(line);
+    if (hidden) {
+      if (lastCard && lastCard.pid === record.pid) {
+        lastCard = { ...lastCard, visible: false, hidden: { at: now(), reason: hidden.reason } };
+      }
       return;
     }
 
@@ -377,6 +443,8 @@ export function createCard(options = {}) {
           // coldMs keeps one meaning on both paths: event -> card visible.
           coldMs: Math.max(0, at - lastCard.spawnedAt),
           alive: true,
+          visible: true,
+          hidden: null,
           warm: {
             mode: 'warm',
             shownMs: asInt(tokens.shownMs),
@@ -412,11 +480,14 @@ export function createCard(options = {}) {
       } else {
         lastClick = { at, action: 'click', focus: focus ?? null };
       }
+      // The warm card hides after a click; it is no longer mergeable.
+      if (lastCard) lastCard = { ...lastCard, visible: false, hidden: { at, reason: 'click' } };
       return;
     }
 
     if (line === 'close') {
       lastClick = { at: now(), action: 'close' };
+      if (lastCard) lastCard = { ...lastCard, visible: false, hidden: { at: now(), reason: 'close' } };
       return;
     }
 
@@ -471,7 +542,7 @@ export function createCard(options = {}) {
       record.alive = false;
       if (current === record) current = null;
       if (lastCard && lastCard.pid === record.pid) {
-        lastCard = { ...lastCard, alive: false, reason: 'spawn-error', stderr: record.stderrBuffer };
+        lastCard = { ...lastCard, alive: false, visible: false, reason: 'spawn-error', stderr: record.stderrBuffer };
       }
       noteError(`card process error: ${errText(err)}`);
     });
@@ -484,6 +555,7 @@ export function createCard(options = {}) {
         lastCard = {
           ...lastCard,
           alive: false,
+          visible: false,
           exitCode: typeof code === 'number' ? code : null,
           signal: signal ?? null,
           reason: record.closedReason ? 'closed' : wasReady ? 'exited' : 'exited-early',
@@ -504,6 +576,9 @@ export function createCard(options = {}) {
     const record = current;
     current = null;
     if (!record) {
+      if (warmHidden.ok && lastCard) {
+        lastCard = { ...lastCard, visible: false, hidden: { at: now(), reason } };
+      }
       return warmHidden.ok ? { closed: true, reason: 'warm-hidden' } : { closed: false, reason: 'not-running' };
     }
     record.closedReason = reason;
@@ -514,7 +589,7 @@ export function createCard(options = {}) {
       noteError(`card kill: ${errText(err)}`);
     }
     if (lastCard && lastCard.pid === record.pid) {
-      lastCard = { ...lastCard, alive: false, reason: 'closed', closedReason: reason };
+      lastCard = { ...lastCard, alive: false, visible: false, reason: 'closed', closedReason: reason };
     }
     return { closed: true, reason: 'closed' };
   }
@@ -534,6 +609,9 @@ export function createCard(options = {}) {
       anchorRect: normalizeRect(payload.anchorRect),
       ttlMs: normalizeTtl(payload.ttlMs, ttlMs),
       theme,
+      // 0.11.0 D4: where the page-half theme probe got its answer, carried all
+      // the way into /status so a wrong-theme card can be explained.
+      themeSource: THEME_SOURCES.has(payload.themeSource) ? payload.themeSource : null,
     };
   }
 
@@ -581,8 +659,10 @@ export function createCard(options = {}) {
         reason: null,
         mode: 'warm',
         theme,
+        themeSource: outbound.themeSource,
         anchorSource,
         anchorRect: outbound.anchorRect,
+        visible: true,
       };
       return { spawned: false, warm: true, mode: 'warm', reason: null, pid: warm.pid ?? null };
     }
@@ -646,8 +726,10 @@ export function createCard(options = {}) {
       // Diagnostics that answer "why did the card show up there / look like that"
       // without a debugger: see /status.card.lastCard.
       theme,
+      themeSource: outbound.themeSource,
       anchorSource,
       anchorRect: outbound.anchorRect,
+      visible: true,
     };
     attach(record, outbound);
 
@@ -659,6 +741,79 @@ export function createCard(options = {}) {
     }
 
     return { spawned: true, reason: null };
+  }
+
+  /**
+   * 0.11.0 D3: refresh the card that is already on screen instead of showing a
+   * new one (same session, inside the merge window). The warm path reuses the
+   * loaded window - one pipe write, TTL restarts. A cold child has no update
+   * channel, so it is replaced in place (still one card, no new flash/sound).
+   *
+   * Suppression is deliberately NOT re-checked: a card the user can already see
+   * keeps showing until its TTL or a `clear`; only show() asks "may I appear?".
+   */
+  function update(patch = {}, hints = {}) {
+    if (disposed) return { updated: false, reason: 'disposed' };
+    if (!isShowing()) return { updated: false, reason: 'not-showing' };
+
+    const theme = THEMES.has(patch.theme) ? patch.theme : lastCard?.theme ?? 'system';
+    const themeSource = THEME_SOURCES.has(patch.themeSource)
+      ? patch.themeSource
+      : lastCard?.themeSource ?? null;
+    const anchorSource =
+      typeof patch.anchorSource === 'string' ? patch.anchorSource : lastCard?.anchorSource ?? 'none';
+    const outbound = buildOutbound(
+      {
+        ...patch,
+        hwnd: patch.hwnd ?? lastCard?.hwnd ?? null,
+        anchorRect: patch.anchorRect ?? lastCard?.anchorRect ?? null,
+        themeSource,
+      },
+      theme,
+    );
+
+    const warm = resident.show(outbound);
+    if (warm.ok) {
+      const at = now();
+      lastCard = {
+        ...(lastCard ?? {}),
+        spawnedAt: at,
+        readyAt: null,
+        coldMs: null,
+        alive: true,
+        visible: true,
+        hidden: null,
+        pid: warm.pid ?? lastCard?.pid ?? null,
+        reason: null,
+        mode: 'warm',
+        theme,
+        themeSource,
+        anchorSource,
+        anchorRect: outbound.anchorRect,
+        updatedAt: at,
+        updates: (lastCard?.updates ?? 0) + 1,
+      };
+      return { updated: true, mode: 'warm', reason: null, pid: warm.pid ?? null };
+    }
+
+    const result = show(
+      {
+        ...patch,
+        anchorRect: outbound.anchorRect,
+        theme,
+        themeSource,
+        anchorSource,
+      },
+      hints,
+    );
+    const replaced = result.spawned === true || result.warm === true;
+    return {
+      updated: replaced,
+      mode: result.warm ? 'warm' : result.spawned ? 'cold' : null,
+      reason: replaced ? null : result.reason ?? 'replace-failed',
+      pid: result.pid ?? null,
+      replaced: true,
+    };
   }
 
   /** Read-only diagnostics for GET /status. Never throws. */
@@ -704,6 +859,8 @@ export function createCard(options = {}) {
 
   return {
     show,
+    update,
+    isShowing,
     close,
     status,
     noteError,

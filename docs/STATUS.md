@@ -1,6 +1,21 @@
 # 状态
 
-## 当前（2026-11-27 10:24，v0.10.0）——完成通知只针对主任务 + 成功提示音独立场景
+## 当前（2026-11-28，v0.11.0 修复）——注册幂等 / page-view 锚点 / 30 秒合并窗口 / 主题来源 / 诊断字段
+
+> **一句话**：0.11.0 的六项修复代码已落地，本轮只补自检并把 0.10.0 的两条旧契约断言改成新契约。离线八套 **1009/1009**（presenter 132 + router 246 + real-node 43 + loader 50 + client 72 + card 189 + config 92 + settings 185，较 0.10.0 基线 966 新增 43 条），逐套 exit=0。**真机视觉/多屏/配色未验证**（沙箱起不了 GUI），由真机复验。
+
+| 项 | 状态 |
+|---|---|
+| D1 koffi 注册幂等 | ✅ `presenter.js` 把 `DshNoticeFlashInfo`/`EnumWindowsProc` 缓存在 koffi 模块对象的 `Symbol.for('dsh-notice-helper.koffi.types')`（configurable）；同一进程第二次 `createPresenter()` 命中缓存（`typeSource:'reused'`），缓存丢失时按 `Duplicate type name` 错误 recover（`:recovered`），`nativeStatus()` 暴露 `typeSource/builds`；恢复失败只降级为 `native.available:false` + error，从不外抛。已用 stub 的进程级注册表模拟重复注册取证（presenter-sim +7） |
+| D2 page-view 锚点 | ✅ 页面半 `viewInfo()` 只接受 `availLeft/availTop/availWidth/availHeight` 全部有限且宽高>0 的 screen；宿主 `parseView` 同一口径，`pageViewRect()` 转 anchor；`resolveAnchor()` 顺序为 native 窗口矩形 > page-view > none——page-view 非法（缺字段/宽高≤0）时 `anchorSource:'none'`、`anchorRect:null`，不编假矩形。`/status.events` 按 `cardPid` 从 `lastCard.placed` 回填 `display/displayIndex/displayCount/workArea/anchor` |
+| D3 30 秒合并窗口 | ✅ `MERGE_WINDOW_MS=30_000`；只有真的出卡（`spawned||warm`）才把时间戳写进 `sessionCardAt`。窗口内同一 `sessionId` 的 attention 不闪不响（`flashSkipped/soundSkipped:'merged'`）、响应用 `merged:{windowMs,ageMs,reason}`；卡片仍显示时 `card.update()` 原地更新（`reason:'updated'`），已关闭则不重弹（`card-closed`）；`/status.merges` 暴露 `{windowMs,count,last}`。边界可取：`ageMs===30000` 视为窗口外、正常新弹 |
+| D4 主题来源回退链 | ✅ `detectThemeInfo()` 返回 `{theme,source}`：读到 DOM 属性为 `attr`，成功读过后再读不到 DOM 按 `lastDetectedTheme` 返回 `cache`，从未成功读过则 `system`；`resetThemeCache()` 供页面重新探测；`themeSource` 经宿主白名单（`attr/cache/system`，其它→null）落到卡片 fields 与 attention 事件 |
+| D5 诊断字段 | ✅ `/status` 新增 `merges`（见 D3）、`events`（`MAX_EVENTS=10` 环形：`{at,event,theme,themeSource,anchorSource,mode,merged,reason,sessionId,cardPid,display,displayIndex}`，最多 10 条、丢最旧）、`card.suppression`（`{available,enabled,reason,foregroundHwnd,targetHwnd}`，无法生效时给出具体原因而不是静默失败） |
+| 本离线自检 | ✅ 八套 **1009/1009**，逐套 exit=0；新增 43 条：D1 +7（fresh/reused/recovered/不可恢复不抛/flash+sound 仍可用）、client 主题与视图 +11（首次 miss→system、有缓存→cache、`resetThemeCache()` 两态、view 白名单、payload `theme/themeSource/view`）、router +25（D2 四种锚点、D3 窗口内/关闭/窗口外 30s 边界、D4 主题源落到卡片、D5 merges/events 环形 10 条/suppression 四支）。`client-sim` 第 245/252 行两条 0.10.0 旧断言已按新契约改写 |
+| 版本/打包 | ⚠️ `package.json` 仍 **0.10.0**、`lib/index.js` 的 `FALLBACK_VERSION='0.11.0'`——版本号未随本轮 bump（由发版步骤统一改，本轮不动产品代码）。改动脚本 `node --check` 全部 exit=0；改动文件 UTF-8 无 BOM；`lib/client.js` 仍是经典脚本（工厂 + 无顶层 import/export） |
+| 真机验收 | ⏳ 真机：① 多屏/副屏时卡片贴 DSH 窗口所在屏（副屏拔掉时 `page-view` 生效、不出现假坐标）；② 同一会话 30 秒内连续两次授权/提问只更新一张卡、不重复闪窗响铃，卡片已关时不再弹；③ `/status.merges/events/card.suppression` 与 `/status.card.lastCard.placed` 的 `display/index` 对得上；④ 主题 `attr/cache/system` 三态与配色。**沙箱无 GUI，视觉与实际时序未验证。** |
+
+## 上一版（2026-11-27 10:24，v0.10.0）——完成通知只针对主任务 + 成功提示音独立场景
 
 > **一句话**：任务完成通知（`event:'complete'`）现在只针对**主任务**——宿主半在 `noteTurnEnd` 从 `session/event` 的完整 Session 上读身份（`session.header.origin==='subagent'` 为权威、`delegationDepth>0`/`session.origin` 佐证、`mnemon-(task|run)-v1-<uuid>` 前缀为**明确标注的辅助**判断），`handleCompletion` 命中子任务时**静默**（不闪窗、不响、不弹卡）、`lastCompletion={notified:false,skipReason:'subagent',isSubagent:true,identitySource,auxPrefix}`、/event 响应带同样标记；`/status.completion.last` 暴露判断字段供真机验收。A0 已取证：session/event 首参就是未包装的 Session（dsh-session index.ts:896-897,977-984,404-421；`readonly header` :574），无降级。授权/问题/方案审阅/other 的 attention 链路**一行未动**。B：新增独立 `success` 声音场景（默认 `windows-notify`＝原 complete 音，默认行为不变），`scenarioForKind('complete')→'success'`，旧 config.json 缺键自动补默认、不重置用户设置；失败仍用 `error`，未新增失败场景。设置页音组新增「任务成功」行（select + 试听，复用现有 UI/令牌）。离线八套 **965/965**（router 189→221、client 58→61、config 86→92、settings 179→185，其余不变），逐套 exit=0；新增断言覆盖子任务静默各来源、主任务照常通知、绿点边沿去重不退化、attention 隔离、success 映射与旧 config 兼容。`node --check` 全过、UTF-8 无 BOM、页面半顶层 import/export 0 命中、`exports.inject` 三项齐全。**A0 身份判据与源码行号已取证（见 DECISIONS D18）；视觉与真机交互未验证：沙箱起不了 GUI，真机上 header.origin 的实际取值、子任务静默观感、成功音试听待真机确认。**
 

@@ -877,6 +877,273 @@ let customSoundId = null;
   }
 }
 
+// --- 0.11.0 D2/D3/D5: anchors, merge window, /status diagnostics -------------
+// The page-view anchor and the merge window only exist behind a card controller,
+// so run a second router instance whose lib/card.js is redirected to card-stub.
+// Everything else (config chain, presenter stub, http layer) stays real code.
+{
+  const realDateNow = Date.now;
+  let fakeNow = 1_760_000_000_000;
+  // Fixed clock: the merge window must be provable without a real sleep.
+  Date.now = () => fakeNow;
+
+  const realCardEnv = process.env.DSH_NOTICE_CARD;
+  const realSuppressEnv = process.env.DSH_NOTICE_SUPPRESS_FOCUSED;
+  process.env.DSH_NOTICE_CARD = '1';
+  process.env.DSH_NOTICE_SUPPRESS_FOCUSED = '1';
+  globalThis.__cardStubState = { visible: false, pid: 9001 };
+  globalThis.__cardCalls = { warm: 0, show: [], update: [], close: [], setPrewarm: [], dispose: 0, noteErrors: [] };
+  globalThis.__cardStub = { show: { spawned: true, warm: false, reason: null, pid: 9001 } };
+  globalThis.__presenterCalls = { flashes: [], beeps: 0, logs: [], sounds: [] };
+  const nativeRect = { x: 100, y: 50, width: 1200, height: 800 };
+  globalThis.__presenterStub = {
+    ...(globalThis.__presenterStub ?? {}),
+    electronAvailable: true,
+    nativeAvailable: true,
+    soundMode: 'native',
+    targetHwnd: 4242,
+    foregroundHwnd: 4242,
+    windowBounds: { ok: true, rect: nativeRect, source: 'rect', error: null },
+  };
+
+  const spyCleanups = [];
+  let spyRegistered = null;
+  let spyServer = null;
+  try {
+    const spyMod = await import(`${indexPath}?card-spy=1`);
+    spyMod.apply({
+      logger: { warn: () => {} },
+      on: () => () => {},
+      webServer: {
+        register(options) {
+          spyRegistered = options;
+          return () => {};
+        },
+        getOrigin: () => 'http://127.0.0.1:60001',
+      },
+      effect(fn) {
+        spyCleanups.push(fn());
+      },
+    });
+    check('spy router registers its own route and effect', spyRegistered !== null && spyCleanups.length === 1, `registered=${spyRegistered !== null} cleanups=${spyCleanups.length}`);
+    check('spy card controller warms once with the switch on', globalThis.__cardCalls.warm === 1, String(globalThis.__cardCalls.warm));
+
+    spyServer = http.createServer((req, res) => spyRegistered.handler(req, res));
+    await new Promise((resolve) => spyServer.listen(0, '127.0.0.1', resolve));
+    const spyBase = `http://127.0.0.1:${spyServer.address().port}/dsh-notice-helper`;
+    const spyCall = async (method, path, body) => {
+      const response = await fetch(`${spyBase}${path}`, {
+        method,
+        body,
+        headers: body === undefined ? undefined : { 'content-type': 'application/json' },
+      });
+      const text = await response.text();
+      let json = null;
+      try {
+        json = JSON.parse(text);
+      } catch {
+        json = null;
+      }
+      return { status: response.status, json, text };
+    };
+    const attention = (extra = {}) =>
+      spyCall('POST', '/event', JSON.stringify({ event: 'attention', count: 1, kind: 'approval', title: 't', ...extra }));
+
+    // D2: anchor priority native window rect > page-view > primary screen.
+    let r = await attention({ title: 'anchor-native' });
+    let shown = globalThis.__cardCalls.show.at(-1);
+    check(
+      'D2 native window rect wins the anchor',
+      r.json?.card?.anchorSource === 'rect' && JSON.stringify(shown?.fields?.anchorRect) === JSON.stringify(nativeRect),
+      r.text,
+    );
+
+    globalThis.__presenterStub = { ...globalThis.__presenterStub, windowBounds: { ok: false, rect: null, source: 'none', error: 'no-window' } };
+    const pageView = { availLeft: -1920, availTop: 0, availWidth: 1920, availHeight: 1040 };
+    r = await attention({ title: 'anchor-page-view', view: pageView });
+    shown = globalThis.__cardCalls.show.at(-1);
+    check(
+      'D2 page-view rect anchors the card when the window rect is unavailable',
+      r.json?.card?.anchorSource === 'page-view' && JSON.stringify(shown?.fields?.anchorRect) === JSON.stringify({ x: -1920, y: 0, width: 1920, height: 1040 }),
+      r.text,
+    );
+
+    r = await attention({ title: 'anchor-invalid-view', view: { availLeft: 10, availTop: 10, availWidth: 0, availHeight: 600 } });
+    shown = globalThis.__cardCalls.show.at(-1);
+    check(
+      'D2 a zero-width page-view falls back to the primary screen (no invented rect)',
+      r.json?.card?.anchorSource === 'none' && shown?.fields?.anchorRect === null,
+      r.text,
+    );
+
+    r = await attention({ title: 'anchor-partial-view', view: { availTop: 5, availHeight: 600 } });
+    shown = globalThis.__cardCalls.show.at(-1);
+    check(
+      'D2 an incomplete page-view is rejected instead of guessed',
+      r.json?.card?.anchorSource === 'none' && shown?.fields?.anchorRect === null,
+      r.text,
+    );
+
+    globalThis.__presenterStub = { ...globalThis.__presenterStub, windowBounds: { ok: true, rect: nativeRect, source: 'rect', error: null } };
+    r = await attention({ title: 'anchor-both', view: pageView });
+    shown = globalThis.__cardCalls.show.at(-1);
+    check(
+      'D2 the native rect still wins when a page-view rect is also present',
+      r.json?.card?.anchorSource === 'rect' && JSON.stringify(shown?.fields?.anchorRect) === JSON.stringify(nativeRect),
+      r.text,
+    );
+
+    // D4: the theme source travels from the page payload into the card fields.
+    r = await attention({ title: 'theme-attr', themeSource: 'attr' });
+    shown = globalThis.__cardCalls.show.at(-1);
+    check('D4 attention themeSource attr reaches the card', shown?.fields?.themeSource === 'attr', JSON.stringify(shown?.fields?.themeSource));
+    r = await attention({ title: 'theme-bogus', themeSource: 'PURPLE' });
+    shown = globalThis.__cardCalls.show.at(-1);
+    check('D4 an unknown themeSource degrades to null', shown?.fields?.themeSource === null, JSON.stringify(shown?.fields?.themeSource));
+
+    // D3: 30s merge window, fixed clock, card stub decides "on screen".
+    const showBefore = globalThis.__cardCalls.show.length;
+    fakeNow += 1;
+    r = await attention({ sessionId: 'merge-1', title: 'first' });
+    check(
+      'D3 the first attention with a session spawns a cold card',
+      r.json?.card?.spawned === true && r.json?.card?.merged === false && r.json?.card?.mode === 'cold',
+      r.text,
+    );
+
+    const flashesAfterFirst = globalThis.__presenterCalls.flashes.length;
+    const beepsAfterFirst = globalThis.__presenterCalls.beeps;
+    fakeNow += 5000;
+    r = await attention({ sessionId: 'merge-1', kind: 'question', title: 'second' });
+    check(
+      'D3 a second attention inside 30s merges into the card on screen',
+      r.json?.card?.merged === true && r.json?.card?.spawned === false && r.json?.card?.updated === true && r.json?.card?.reason === 'updated',
+      r.text,
+    );
+    check(
+      'D3 merged attention skips flash and sound entirely',
+      r.json?.flashSkipped === 'merged' &&
+        r.json?.soundSkipped === 'merged' &&
+        r.json?.flash === false &&
+        r.json?.sound === 'silent' &&
+        globalThis.__presenterCalls.flashes.length === flashesAfterFirst &&
+        globalThis.__presenterCalls.beeps === beepsAfterFirst,
+      JSON.stringify({ flashes: globalThis.__presenterCalls.flashes.length, beeps: globalThis.__presenterCalls.beeps }),
+    );
+    check(
+      'D3 merged response reports the window and the measured age',
+      r.json?.merged?.windowMs === 30000 && r.json?.merged?.ageMs === 5000 && r.json?.merged?.reason === 'updated',
+      JSON.stringify(r.json?.merged),
+    );
+    const updateFields = globalThis.__cardCalls.update.at(-1)?.fields;
+    check(
+      'D3 merging updates the existing card instead of spawning another',
+      globalThis.__cardCalls.show.length === showBefore + 1 && updateFields?.kind === 'question' && updateFields?.title === 'second',
+      JSON.stringify({ shows: globalThis.__cardCalls.show.length, updates: globalThis.__cardCalls.update.length }),
+    );
+
+    globalThis.__cardStub = { ...globalThis.__cardStub, showing: false };
+    fakeNow += 1000;
+    const updatesBeforeClosed = globalThis.__cardCalls.update.length;
+    r = await attention({ sessionId: 'merge-1', title: 'closed' });
+    check(
+      'D3 a card that already closed is not re-shown inside the window',
+      r.json?.card?.merged === true &&
+        r.json?.card?.updated === false &&
+        r.json?.card?.reason === 'card-closed' &&
+        r.json?.card?.spawned === false &&
+        globalThis.__cardCalls.update.length === updatesBeforeClosed &&
+        globalThis.__cardCalls.show.length === showBefore + 1,
+      r.text,
+    );
+
+    globalThis.__cardStub = { ...globalThis.__cardStub, showing: true };
+    fakeNow += 24000; // exactly 30000ms after the last real show
+    r = await attention({ sessionId: 'merge-1', title: 'later' });
+    check(
+      'D3 the window is exclusive at 30s: exactly 30s spawns a new card',
+      r.json?.card?.merged === false && r.json?.card?.spawned === true && r.json?.merged === undefined && globalThis.__cardCalls.show.length === showBefore + 2,
+      r.text,
+    );
+
+    const st = (await spyCall('GET', '/status')).json ?? {};
+    check(
+      'D3 /status.merges reports the window, the count and the last merge',
+      st.merges?.windowMs === 30000 && st.merges?.count === 2 && st.merges?.last?.reason === 'card-closed' && typeof st.merges?.last?.ageMs === 'number',
+      JSON.stringify(st.merges),
+    );
+    const lastEvent = Array.isArray(st.events) ? st.events.at(-1) : null;
+    check(
+      'D3 attention events record merged/reason/session/anchorSource',
+      lastEvent?.event === 'attention' && lastEvent?.merged === false && lastEvent?.sessionId === 'merge-1' && lastEvent?.anchorSource === 'rect' && typeof lastEvent?.at === 'number',
+      JSON.stringify(lastEvent),
+    );
+    check(
+      'D5 /status.events is a bounded array of events with display slots',
+      Array.isArray(st.events) && st.events.length <= 10 && st.events.every((e) => typeof e.at === 'number' && 'display' in e && 'displayIndex' in e),
+      `len=${st.events?.length}`,
+    );
+    check('D4 attention events keep a valid themeSource', st.events?.some((e) => e.themeSource === 'attr') === true, JSON.stringify(st.events?.map((e) => e.themeSource)));
+
+    for (let i = 0; i < 12; i += 1) {
+      fakeNow += 1;
+      await attention({ title: `ring-${i}` });
+    }
+    const ring = (await spyCall('GET', '/status')).json?.events ?? [];
+    check(
+      'D5 the event ring keeps only the newest 10 and drops the oldest',
+      ring.length === 10 && ring.at(-1)?.event === 'attention' && ring.at(-1)?.sessionId === null,
+      `len=${ring.length} tail=${JSON.stringify(ring.at(-1))}`,
+    );
+
+    const sup = (await spyCall('GET', '/status')).json?.card?.suppression;
+    check(
+      'D5 suppression reports both hwnds when the probe can work',
+      sup?.available === true && sup?.enabled === true && sup?.reason === null && sup?.foregroundHwnd === 4242 && sup?.targetHwnd === 4242,
+      JSON.stringify(sup),
+    );
+
+    globalThis.__presenterStub = { ...globalThis.__presenterStub, foregroundHwnd: 0 };
+    const supMissingForeground = (await spyCall('GET', '/status')).json?.card?.suppression;
+    check(
+      'D5 an unresolved foreground window is reported instead of looking disabled',
+      supMissingForeground?.available === false && supMissingForeground?.enabled === true && supMissingForeground?.reason === 'foreground window not resolved' && supMissingForeground?.targetHwnd === 4242,
+      JSON.stringify(supMissingForeground),
+    );
+
+    globalThis.__presenterStub = { ...globalThis.__presenterStub, foregroundHwnd: 4242, nativeAvailable: false };
+    const supNoNative = (await spyCall('GET', '/status')).json?.card?.suppression;
+    check(
+      'D5 suppression names the missing native backend',
+      supNoNative?.available === false && supNoNative?.enabled === true && String(supNoNative?.reason).startsWith('native backend unavailable:'),
+      JSON.stringify(supNoNative),
+    );
+
+    globalThis.__presenterStub = { ...globalThis.__presenterStub, nativeAvailable: true };
+    process.env.DSH_NOTICE_SUPPRESS_FOCUSED = '0';
+    const supOff = (await spyCall('GET', '/status')).json?.card?.suppression;
+    check(
+      'D5 suppression off says so and presents no hwnds',
+      supOff?.available === false && supOff?.enabled === false && supOff?.reason === 'card.suppressWhenFocused=false' && supOff?.foregroundHwnd === null && supOff?.targetHwnd === null,
+      JSON.stringify(supOff),
+    );
+  } finally {
+    if (spyServer) await new Promise((resolve) => spyServer.close(resolve));
+    for (const dispose of spyCleanups) {
+      try {
+        if (typeof dispose === 'function') dispose();
+      } catch {
+        // cleanup is best effort
+      }
+    }
+    Date.now = realDateNow;
+    if (realCardEnv === undefined) delete process.env.DSH_NOTICE_CARD;
+    else process.env.DSH_NOTICE_CARD = realCardEnv;
+    if (realSuppressEnv === undefined) delete process.env.DSH_NOTICE_SUPPRESS_FOCUSED;
+    else process.env.DSH_NOTICE_SUPPRESS_FOCUSED = realSuppressEnv;
+  }
+}
+
 // --- unload safety ----------------------------------------------------------
 {
   let threw = false;
