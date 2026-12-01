@@ -18,3 +18,7 @@ logs/
 *.tmp
 *.bak-*
 *.rsp
+
+# evidence run outputs (keep .mjs sources, drop local-path snapshots)
+docs/evidence/*.txt
+.tmp/

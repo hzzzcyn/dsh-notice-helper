@@ -47,7 +47,10 @@ export const DEFAULTS = Object.freeze({
   // makes later events feel instant, so "off" is the deliberate choice.
   // `theme` defaults to follow: the card keeps tracking the DSH theme probe;
   // 'dark'/'light' are the deliberate user overrides.
-  card: Object.freeze({ ttlMs: DEFAULT_TTL_MS, suppressWhenFocused: true, prewarm: true, theme: 'follow' }),
+  // 0.12.0 `bootstrapDownload` defaults to true: when no electron.exe exists,
+  // the plugin fetches its own copy (same path dsh-pet uses). Off restores the
+  // 0.11.0 behaviour: no download, diagnostics only.
+  card: Object.freeze({ ttlMs: DEFAULT_TTL_MS, suppressWhenFocused: true, prewarm: true, theme: 'follow', bootstrapDownload: true }),
 });
 
 /**
@@ -118,7 +121,10 @@ export function validate(patch, { customIds = [] } = {}) {
   const changed = [];
 
   for (const key of Object.keys(patch)) {
-    if (key !== 'enabled' && key !== 'sounds' && key !== 'card') {
+    // 0.12.0: `bootstrapRetry` is a one-shot action flag (settings page
+    // 「立即下载/重试」), never persisted: validate() simply never copies it
+    // into `out`, so the stored config stays clean.
+    if (key !== 'enabled' && key !== 'sounds' && key !== 'card' && key !== 'bootstrapRetry') {
       return { ok: false, detail: `unknown field: ${key}` };
     }
   }
@@ -152,7 +158,7 @@ export function validate(patch, { customIds = [] } = {}) {
     if (!isPlainObject(patch.card)) return { ok: false, detail: 'card must be an object' };
     const card = {};
     for (const key of Object.keys(patch.card)) {
-      if (key !== 'ttlMs' && key !== 'suppressWhenFocused' && key !== 'prewarm' && key !== 'theme') {
+      if (key !== 'ttlMs' && key !== 'suppressWhenFocused' && key !== 'prewarm' && key !== 'theme' && key !== 'bootstrapDownload') {
         return { ok: false, detail: `unknown field: card.${key}` };
       }
       if (key === 'ttlMs') {
@@ -244,6 +250,10 @@ function normalize(raw, { customIds = [], hasCustoms = false } = {}) {
       if (hasOwn(raw.card, 'prewarm')) {
         if (typeof raw.card.prewarm === 'boolean') config.card.prewarm = raw.card.prewarm;
         else notes.push('card.prewarm is not a boolean; default kept');
+      }
+      if (hasOwn(raw.card, 'bootstrapDownload')) {
+        if (typeof raw.card.bootstrapDownload === 'boolean') config.card.bootstrapDownload = raw.card.bootstrapDownload;
+        else notes.push('card.bootstrapDownload is not a boolean; default kept');
       }
       if (hasOwn(raw.card, 'theme')) {
         if (typeof raw.card.theme === 'string' && CARD_THEMES.includes(raw.card.theme)) config.card.theme = raw.card.theme;

@@ -1,6 +1,41 @@
 # 状态
 
-## 当前（2026-11-28，v0.11.0 修复）——注册幂等 / page-view 锚点 / 30 秒合并窗口 / 主题来源 / 诊断字段
+## 当前（2026-12-02，v0.12.0 第二件事）——桌面卡片 Electron 自举（no-electron 自动下载，与 dsh-pet 共享）
+
+> **一句话**：朋友机器桌面卡片永不弹的根因（三个 electron.exe 候选全空 → `{spawned:false,reason:'no-electron'}`）已修：新 `lib/bootstrap.js`（~620 行，零运行时依赖）在缺 exe 时自动从 npmmirror 下载 electron v43.3.0（与 dsh-pet 同源同版本）、SHA256 对 `SHASUMS256.txt` 校验后原子落到 `~/.dsh/electron/electron.exe`（与 dsh-pet 共享同一路径），成功后下次 card.show() 正常弹卡；失败只进 `/status.card.bootstrap` 诊断，绝不影响闪窗/提示音主链路。设置页「桌面卡片」组新增自动下载开关（默认开）+ 状态行 + 「立即下载」按钮。离线十二套 **1222/1222**（存量十套 1117 不变 + 新增 bootstrap-sim 60 + bootstrap-wiring-sim 45），逐套 exit=0；真网络端到端实测通过（见下）。
+
+| 项 | 状态 |
+|---|---|
+| 自举模块 `lib/bootstrap.js` | ✅ `createElectronBootstrap({log,env,homedirImpl,fsImpl,now,timer,fetchImpl,extractImpl,verifyImpl,landingDir,…})` 八态状态机 `idle/checking/downloading/extracting/verifying/ready/failed/disabled`；单飞：running 时再触发 `{started:false,reason:'already-running'}`；复用优先：exe 已存在非空→`ready`+`already-present` 零网络；管线 = SHASUMS256.txt → zip（各 3 次尝试、间隔 2s、stale 判定防串轮）→ SHA256 验 zip → 系统 `tar.exe` 解压 → `renameSync` 原子落盘（workDir=`<landing>/.bootstrap-tmp`，成败都清理）；10min 超时 AbortController；`dispose()` abort 在飞下载且孤儿管线落盘前终检不落地；`setEnabled(false)`→disabled（关=0.11 现状只记诊断） |
+| 下载源与落点 | ✅ 固定 `https://npmmirror.com/mirrors/electron/` v43.3.0（与 dsh-pet 同源同版本，dsh-pet app.js:973 ensureElectronDownload 对照）；校验 `SHASUMS256.txt`（node:crypto sha256，行格式 `<hex> *<file>` 星号分隔已容错）；只落 `~/.dsh/electron/electron.exe`（`homedir()/.dsh/electron`，**故意不读 DSH_HOME**——必须与 card.js 候选 #2 完全一致，sim 有用例钉住）；解压用系统自带 `tar.exe`（本机 bsdtar 3.8.9 / libarchive 3.8.9，实测支持 zip：`tar -tf` 列成员 + `tar -xf` 解出；zip 整包 SHA256 先验，包内成员完整性由校验通过的 zip 保证，与 @electron/get 同语义） |
+| 触发点 | ✅ ①安装尾部 auto（装完缺 exe 就开始备）②`/event` 得 `reason:'no-electron'` 时 auto（响应体不动）③设置页开关 `card.bootstrapDownload`（默认开，缺字段按 `!== false` 容错=开）④`POST /config {bootstrapRetry:true}` 手动重试（validate 顶层白名单、不落盘不进 changed）；并发/重复触发全部合并为单次执行 |
+| 诊断字段 | ✅ `/status.card.bootstrap` = `{state,attempt,error,startedAt,finishedAt,source,progressPct,target,lastResult,running}` 10 键（`lastResult` 含 url/shasumsUrl/bytes/exeBytes/sha256/elapsedMs/version/mirror/finishedAt；`progressPct` 仅 downloading 态非 null）；`GET /config` 顶层 `bootstrap` 同快照（设置页数据源）；磁盘不足/网络失败/校验失败/解压失败全部落 `state:'failed'`+`error` 文案（如 `shasums-fetch-failed: timeout`、`verify-failed: sha-mismatch: got <hex>`、`extract-failed: tar-exit-1`、`land-failed: <code>`），不抛错不拖挂 |
+| 设置页（lib/client.js） | ✅ 「桌面卡片」组新增：「自动下载 Electron」Switch（`toggleCardBootstrap`，`buildPatch` card 段 diff）+「Electron 下载」状态行（`bootstrapStatusText` 纯函数：空闲/准备中…/下载中 x%/就绪/下载失败：<原因> 红字）+「立即下载」按钮（busy 时「后台进行中…」禁用；`bootstrapIsBusy` 时每 2s 轮询刷新）；全部走既有 request()/POST /config 8s 超时失败回滚通道；`__test` 暴露三新纯函数 |
+| 零依赖 | ✅ `package.json` **dependencies 键仍不存在**（`node:crypto` 算哈希、全局 fetch 下载、系统 tar.exe 解压——三项都有实测证据）；peerDependencies 未动 |
+| 真网络验证 | ✅ `docs/evidence/probe-bootstrap-realnet.mjs`（landingDir 重定向到 `.tmp` 私有 scratch，**~/.dsh 未动**，跑完即清）：URL `https://npmmirror.com/mirrors/electron/v43.3.0/electron-v43.3.0-win32-x64.zip`，zip **144,396,349 B**，sha256 `18528bedc6a9b04bdc5efb7b803cbc3cb0e5ea6415d54046e23d464d89a00da9`（对 SHASUMS256.txt 验证通过），耗时 **41.7s**，解出 electron.exe **225,441,792 B——与 dsh-pet 当年下载的 `~/.dsh/electron/electron.exe` 字节数完全一致**（同源同版本交叉印证） |
+| 离线自检 | ✅ 十二套 **1222/1222**（presenter 132 + router 246 + router-real-node 43 + loader 50 + client 72 + card 189 + config 92 + settings 185 + request-trust 67 + trust-fence 41 = 存量 1117；新增 bootstrap-sim 60（14 组：happy/reuse/single-flight/校验失败不落盘/解压失败/disabled+manual 绕过/config 校验/路径钉死/进度/零字节重下/dispose 孤儿不落地/stale 复用/timeout）+ bootstrap-wiring-sim 45（7 组：install 自动自举→/status、**下载中 POST /event 48ms 返回 `{spawned:false,reason:'no-electron'}` 与 0.11 行为一致不等待下载**、开闘→ready、双实例复用+开关 off/on 持久化、bootstrapRetry 手动重试+关开关绕过、响应形状、dispose 无错日志）），逐套 exit=0 |
+| 版本/打包 | ✅ `package.json` 0.12.0、`FALLBACK_VERSION='0.12.0'` 不变；description 更新为「缺 electron.exe 时可自举下载（npmmirror 镜像 + SHASUMS256 校验，与 dsh-pet 共享 ~/.dsh/electron）；不开额外端口」；`node --check` 改动文件 exit=0、UTF-8 无 BOM；未 commit 未发布 |
+| 边界遵守 | ✅ `lib/request-trust.js` **零改动**（`git diff -- …request-trust.js` = 0 行）；路由路径与 /event /status /config /preview /sound 既有响应结构未动（/status.card 加 bootstrap 字段、/config 加顶层 bootstrap 字段，纯增量）；`lib/client.js` 仅按任务要求 3 改设置页（观测/上报链路未动）；README「桌面卡片依赖 electron.exe…可自举下载，与 dsh-pet 共享」+ 故障表一行、`docs/ARCHITECTURE.md` 四层约束与 Electron 路径条目两处已同步 |
+| 真机验收 | ⏳ 真机（无 dsh-pet 的机器）：①装 0.12.0 重启 DSH，`/status.card.bootstrap` 应从 downloading 走到 ready（首次 /event 或安装时触发）；②卡片正常弹出；③设置页状态行/按钮/开关可用；④关掉「自动下载」后回到 0.11 行为（只记 no-electron 诊断） |
+
+**真网络探针坐实并修掉的三个坑**（都是 mock 撞不出来的）：①npmmirror 对 `SHASUMS256.txt` 回 `Content-Encoding: gzip` + `Content-Length` = 压缩字节数（3359），undici 自动解压后实收 7610 字节 → 流式计数按声明长度误判 `short-read`，已修（压缩传输时不信任 Content-Length 等式，完整性由 SHA256 兜底）；②SHASUMS 行格式是 `<hex> *<file>`（二进制模式星号标记，无空格）→ 解析容错剥离 `*`；③真实 electron win32-x64 zip 是**扁平结构**（75 个成员全在根目录，`electron.exe` 在根，无版本前缀文件夹）→ `zipMember='electron.exe'`。
+
+## 同版第一件事（2026-12-02，v0.12.0）——HTTP 路由请求信任围栏（防 drive-by / DNS rebinding）
+
+> **一句话**：漏洞（伪造 `Host: evil.example.com` / `Origin: https://evil.example.com` 打 /status 全 200，任意网页可 drive-by + DNS rebinding）已修复：新 `lib/request-trust.js`（零 import 纯函数）+ handler 入口围栏 + `/status.security` 诊断 + 版本 0.12.0。离线十套 **1117/1117**（新增 request-trust-sim 67 + trust-fence-router-sim 41，存量八套 1009 不变），逐套 exit=0，新增两套各连跑 20 遍零失败。语义对照内核 `@deepseek-ai/dsh-client-connection src/api-request-trust.ts`（只抄语义，零 import）。围栏是纯服务端逻辑，离线证据已端到端覆盖（真实 node:http + 原始 TCP）；真机 GUI 行为未验证（沙箱无 GUI，本轮不改任何视觉/客户端代码）。
+
+| 项 | 状态 |
+|---|---|
+| 围栏三层 | ✅ `checkRequestTrust(req,{origin,extraHosts})`（request-trust.js:175-214）：① Host 每请求必查——缺失/空白/解析失败→拒；放行集合 = loopback（localhost / `[::1]` / 127.0.0.0/8 四段各≤255）∪ 声明 origin authority（`readOrigin(ctx)`→`new URL(origin).host`）∪ `DSH_NOTICE_TRUST_HOSTS`；② `sec-fetch-site` trim+小写 === 'cross-site'→拒（比内核裸比较加严）；③ Origin 头存在时：字面 'null'（大小写不敏感）→拒；否则必须与 Host 同 authority（`new URL(origin).host === host`，仅 http/https，ftp:/file: 一律拒）；无 Origin→过（curl / node / DSH 桌面 IPC 靠这条放行）。比内核另加严：origin 大小写归一、默认端口归一（`http://x:80` ≡ `x:80`） |
+| 逃生门 | ✅ 仅环境变量 `DSH_NOTICE_TRUST_HOSTS`（index.js:76,538-544 读、request-trust.js:98-107 判）：逗号分隔 `host[:port]`；portless 匹配任意端口、带端口精确匹配、大小写不敏感、IPv6 方括号保真、`user@host`/路径/百分号编码等坏 entry 静默忽略；无任何总开关 |
+| 拒绝路径 | ✅ handler try 块内、URL 解析之前（index.js:1517-1527）：不信任→`sendJson(res,403,{ok:false,reason:'untrusted-request',fence})` + return，响应无任何 CORS 头；拒绝记入 `trust={rejected,recent}`（index.js:527-536，环形 `MAX_TRUST_REJECTS=10`，重启清零）；`/status` 新增 `security:{rejected,recent:[≤10 条 {time,fence,host,origin}]}`（index.js:821-824），其余字段与键序未动 |
+| 鲁棒性 | ✅ checkRequestTrust 内部全 try/catch、任何输入不 throw：null/undefined/数字/字符串 req、headers 为 null/数字/数组、header 值非字符串、`headers.get` 抛错、垃圾 options（null/'garbage'/42/{origin:42}/{extraHosts:42}/{extraHosts:{…}}）共 15 类输入全部 `{trusted:false}` 且**不放松**正常请求判定；外层兜底 `{trusted:false,fence:'host'}`（request-trust.js:210-213） |
+| 版本/打包 | ✅ `package.json` 0.12.0（顶层键 name…license 共 15 个，**无 dependencies/devDependencies——零新增依赖**，peerDependencies 未动）；`FALLBACK_VERSION='0.12.0'`；`request-trust.js` 214 行零 import/require（URL 用全局）；`node --check` 两文件 exit=0；UTF-8 无 BOM；未改 cordis.patch.yml、未 git commit |
+| 离线自检 | ✅ 十套 **1117/1117**（presenter 132 + router 246 + real-node 43 + loader 50 + client 72 + card 189 + config 92 + settings 185 + request-trust 67 + trust-fence-router 41），逐套 exit=0；新增 `request-trust-sim.mjs`（67 条：host 16/declared 5/fetch-metadata 5/origin 13/extra-hosts 11/malformed 9/junk-options 6/Headers 实例 2）与 `trust-fence-router-sim.mjs`（41 条：A1-A14 场景，原生 node:http `setHost:false` + 原始 TCP HTTP/1.0，覆盖任务要求的全部 8 条围栏用例 + 畸形头不炸 + 环形缓冲封顶 + 双实例状态隔离 + 围栏先于路由）；两套各连跑 20 遍 0 失败 |
+| 边界遵守 | ✅ `lib/client.js` 一行未动；卡片 UI / 声音 / suppressWhenFocused / 预热逻辑未动；路由路径与 /event /status /config /preview /sound 既有响应结构未动（/status 仅新增 security 字段）；无 CHANGELOG 文件（仓库本无，不新建）；无 Electron 自举 |
+| 真机验收 | ⏳ 真机（重启 DSH 后）：① 正常通知/卡片/声音不受影响（同源请求无 Origin 头→放行）；② 浏览器任意网页访问 `http://127.0.0.1:<port>/dsh-notice-helper/status` 应 403 `untrusted-request`（fence=host 或 origin），/status.security 计数增长；③ 确需反代/自定义域时设 `DSH_NOTICE_TRUST_HOSTS=host[:port]` 后伪造 Host 放行 |
+
+## 上一版（2026-11-28，v0.11.0 修复）——注册幂等 / page-view 锚点 / 30 秒合并窗口 / 主题来源 / 诊断字段
 
 > **一句话**：0.11.0 的六项修复代码已落地，本轮只补自检并把 0.10.0 的两条旧契约断言改成新契约。离线八套 **1009/1009**（presenter 132 + router 246 + real-node 43 + loader 50 + client 72 + card 189 + config 92 + settings 185，较 0.10.0 基线 966 新增 43 条），逐套 exit=0。**真机视觉/多屏/配色未验证**（沙箱起不了 GUI），由真机复验。
 
