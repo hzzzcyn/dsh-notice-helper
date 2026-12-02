@@ -148,6 +148,12 @@ async function call(method, path, { body, headers } = {}) {
       : s.card?.electronPath === null && typeof s.card?.electronError === 'string',
     JSON.stringify({ path: s.card?.electronPath, error: s.card?.electronError }),
   );
+  // --- 0.13.0: card answer instrumentation --------------------------------
+  check(
+    'status.card.lastAnswer key exists (null before any answer, 0.13.0)',
+    'lastAnswer' in (s.card ?? {}) && s.card?.lastAnswer === null,
+    JSON.stringify(s.card?.lastAnswer),
+  );
 
   // --- 0.2.2: backend + runtime reporting -------------------------------
   check('status.native present with available/koffiPath/error', s.native !== null && typeof s.native === 'object' && 'available' in s.native && 'koffiPath' in s.native && 'error' in s.native, JSON.stringify(s.native));
@@ -1127,6 +1133,72 @@ let customSoundId = null;
       supOff?.available === false && supOff?.enabled === false && supOff?.reason === 'card.suppressWhenFocused=false' && supOff?.foregroundHwnd === null && supOff?.targetHwnd === null,
       JSON.stringify(supOff),
     );
+
+    // --- 0.13.0: host-side interactive whitelist + stack counter ------------
+    // Placed after every section that asserts on merges/events state, because
+    // these attentions are real events too (they bump merges.count and push
+    // entries out of the D5 event ring).
+    const attention13 = (extra = {}) =>
+      spyCall('POST', '/event', JSON.stringify({ event: 'attention', count: 1, kind: 'approval', title: 't', ...extra }));
+    let shown13 = globalThis.__cardCalls.show.at(-1);
+    check(
+      '0.13.0 approval attention carries interactive.actions [allow, reject]',
+      Array.isArray(shown13?.fields?.interactive?.actions)
+        && shown13.fields.interactive.actions.length === 2
+        && shown13.fields.interactive.actions[0] === 'allow'
+        && shown13.fields.interactive.actions[1] === 'reject',
+      JSON.stringify(shown13?.fields?.interactive),
+    );
+    check(
+      '0.13.0 interactive omits sessionId when the attention has none',
+      !('sessionId' in (shown13?.fields?.interactive ?? {})),
+      JSON.stringify(shown13?.fields?.interactive),
+    );
+    r = await attention13({ sessionId: 'iv-plan', kind: 'plan-review', title: 'plan' });
+    shown13 = globalThis.__cardCalls.show.at(-1);
+    check(
+      '0.13.0 plan-review attention whitelists approve/decline + carries sessionId',
+      shown13?.fields?.interactive?.actions?.[0] === 'approve'
+        && shown13?.fields?.interactive?.actions?.[1] === 'decline'
+        && shown13?.fields?.interactive?.sessionId === 'iv-plan',
+      JSON.stringify(shown13?.fields?.interactive),
+    );
+    r = await attention13({ sessionId: 'iv-q', kind: 'question', title: 'q' });
+    shown13 = globalThis.__cardCalls.show.at(-1);
+    check(
+      '0.13.0 question attention gets NO interactive field (guide card only)',
+      !('interactive' in (shown13?.fields ?? {})),
+      JSON.stringify(shown13?.fields?.interactive ?? null),
+    );
+    // Stack counter: different sessions while a card is showing bump +N; the
+    // router passes the raw counter, but lib/index.js only attaches it at >=2.
+    // Advance the fake clock past every open merge window first, then drain the
+    // install-scoped counter with a sessionless attention.
+    fakeNow += 31_000;
+    delete globalThis.__cardStub.showing;
+    globalThis.__cardStub = { ...globalThis.__cardStub, showing: true };
+    await attention13({ title: 'stack-drain' });
+    r = await attention13({ sessionId: 'stack-reset', title: 'stack-reset' });
+    shown13 = globalThis.__cardCalls.show.at(-1);
+    check(
+      '0.13.0 the first showing session carries no stackCount (counter starts at 0)',
+      !('stackCount' in (shown13?.fields ?? {})),
+      JSON.stringify(shown13?.fields?.stackCount ?? null),
+    );
+    r = await attention13({ sessionId: 'stack-a', title: 'stack-a' });
+    shown13 = globalThis.__cardCalls.show.at(-1);
+    check('0.13.0 the second different session reaches stackCount 2', shown13?.fields?.stackCount === 2, JSON.stringify(shown13?.fields?.stackCount ?? null));
+    r = await attention13({ sessionId: 'stack-b', title: 'stack-b' });
+    shown13 = globalThis.__cardCalls.show.at(-1);
+    check('0.13.0 the third different session reaches stackCount 3', shown13?.fields?.stackCount === 3, JSON.stringify(shown13?.fields?.stackCount ?? null));
+    r = await attention13({ sessionId: 'stack-b', title: 'stack-b-again' });
+    shown13 = globalThis.__cardCalls.update.at(-1);
+    check(
+      '0.13.0 the SAME session inside the window resets the counter (update fields carry no stackCount)',
+      !('stackCount' in (shown13?.fields ?? {})),
+      JSON.stringify(shown13?.fields?.stackCount ?? null),
+    );
+    delete globalThis.__cardStub.showing;
   } finally {
     if (spyServer) await new Promise((resolve) => spyServer.close(resolve));
     for (const dispose of spyCleanups) {

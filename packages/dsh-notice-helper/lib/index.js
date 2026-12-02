@@ -31,7 +31,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import { createPresenter } from './presenter.js';
-import { createCard } from './card.js';
+import { buildInteractiveField, createCard } from './card.js';
 import { createElectronBootstrap } from './bootstrap.js';
 import { createConfigStore, DEFAULTS, SCENARIOS, scenarioForKind, validateSound } from './config.js';
 import { addCustom, listBuiltins, listCustom, removeCustom } from './sounds.js';
@@ -70,7 +70,7 @@ const MERGE_WINDOW_MS = 30_000;
 // ring below keeps the last 10 notifications with every decision attached, so a
 // wrong screen / wrong theme can be explained after the fact.
 const MAX_EVENTS = 10;
-const FALLBACK_VERSION = '0.12.0';
+const FALLBACK_VERSION = '0.13.0';
 // 0.12.0 request trust fence: ring-buffer cap for rejected requests and the
 // escape-hatch env var (comma-separated extra host[:port] authorities).
 const MAX_TRUST_REJECTS = 10;
@@ -559,6 +559,10 @@ function install(ctx) {
   // 0.11.0 D3: when a card was last really shown, per session. A second
   // attention inside MERGE_WINDOW_MS updates that card instead of popping one.
   const sessionCardAt = new Map();
+  // 0.13.0 stacking: which session the currently visible card was shown for,
+  // and how many other sessions piled on (feeds the design §6 "+N" badge).
+  let cardOwnerSession = null;
+  let stackCount = 0;
   const merges = { windowMs: MERGE_WINDOW_MS, count: 0, last: null };
 
   // 0.11.0 D2/D4: last 10 notifications with every decision attached, so a
@@ -905,6 +909,18 @@ function install(ctx) {
     const { anchorRect, anchorSource } = resolveAnchor(payload, target);
     const title = payload.title ?? target?.title ?? 'DeepSeek Harness';
     const bodyText = payload.body ?? KIND_BODY[payload.kind] ?? KIND_BODY.other;
+    // 0.13.0 interactive card (design §9.3): the host decides which kinds are
+    // answerable and whitelists the actions; the card never infers semantics.
+    // `sessionId` rides along so the browser half can match the answer back to
+    // the DSH pending interaction it came from.
+    const interactive = buildInteractiveField(payload.kind, sessionId);
+    // 0.13.0 stacking (design §6): a different session's attention while a card
+    // is already showing bumps the "+N" counter instead of spawning a card.
+    if (card.isShowing() === true && sessionId && cardOwnerSession && sessionId !== cardOwnerSession) {
+      stackCount += 1;
+    } else {
+      stackCount = 0;
+    }
     const cardFields = {
       title,
       body: bodyText,
@@ -916,6 +932,8 @@ function install(ctx) {
       ttlMs: current.ttlMs.value,
       theme: cardTheme,
       themeSource: payload.themeSource ?? null,
+      ...(interactive ? { interactive } : {}),
+      ...(stackCount >= 2 ? { stackCount } : {}),
     };
 
     // 0.11.0 D3: one approval flow makes DSH's pending set bounce, so every
@@ -1018,7 +1036,11 @@ function install(ctx) {
 
     // 0.11.0 D3: only a card that really appeared opens the merge window.
     const shown = cardResult?.spawned === true || cardResult?.warm === true;
-    if (sessionId && shown) sessionCardAt.set(sessionId, Date.now());
+    if (sessionId && shown) {
+      sessionCardAt.set(sessionId, Date.now());
+      // 0.13.0: the session this on-screen card belongs to (for the +N counter).
+      cardOwnerSession = sessionId;
+    }
     // 0.12.0 bootstrap: a no-electron miss is the trigger to fetch electron in
     // the background. Fire-and-forget — this response must not wait for a
     // download, and the body below stays byte-identical to 0.11.0.
@@ -1267,6 +1289,9 @@ function install(ctx) {
     } catch (err) {
       history.lastError = presenter.noteError('card.close', err);
     }
+    // 0.13.0: the card the +N counter belonged to is gone - reset the stack.
+    cardOwnerSession = null;
+    stackCount = 0;
     // 0.11.0 D3: a clear does NOT reset the merge window. The bounce the user
     // hit is exactly 1 -> 0 (clear) -> 1; wiping the timestamps here would let
     // every bounce pop another card, which is the bug being fixed.

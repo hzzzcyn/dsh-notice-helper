@@ -34,13 +34,39 @@ const path = require('node:path');
 const { app, BrowserWindow, ipcMain, nativeTheme, screen, session } = require('electron');
 
 const {
-  CARD_HEIGHT,
+  CARD_HEIGHT_ANSWER,
+  CARD_HEIGHT_NOTIFY,
   CARD_MARGIN,
   CARD_WIDTH,
   DEFAULT_TTL_MS,
+  FALLBACK_HEIGHT,
+  FALLBACK_WIDTH,
   HOVER_LEAVE_GRACE_MS,
+  NARROW_WORKAREA_WIDTH,
 } = require('./constants.cjs');
 const { checkAnchor, placeCard } = require('./geometry.cjs');
+
+/** Kinds the design contract marks answerable (taller window, button row). */
+const ANSWERABLE_KINDS = new Set(['approval', 'plan-review']);
+/** Choices main.cjs will echo to stdout; anything else is dropped. */
+const ANSWER_CHOICES = new Set(['allowed-once', 'rejected', 'approve', 'decline']);
+/** Design §4: after a successful answer the host hides the card this soon. */
+const ANSWER_HIDE_DELAY_MS = 1400;
+
+/** Window height follows the kind: answerable cards reserve a button row. */
+function heightFor(kind) {
+  return ANSWERABLE_KINDS.has(kind) ? CARD_HEIGHT_ANSWER : CARD_HEIGHT_NOTIFY;
+}
+
+/** Narrow work areas fall back to the old 0.12.0 footprint (design §7). */
+function sizeForWorkArea(workArea) {
+  const area = workArea && typeof workArea === 'object' ? workArea : {};
+  const width = Number(area.width);
+  if (Number.isFinite(width) && width > 0 && width < NARROW_WORKAREA_WIDTH) {
+    return { width: FALLBACK_WIDTH, height: FALLBACK_HEIGHT };
+  }
+  return { width: CARD_WIDTH, height: null };
+}
 
 const INDEX_HTML = path.join(__dirname, 'index.html');
 const PRELOAD = path.join(__dirname, 'preload.cjs');
@@ -347,6 +373,8 @@ let standby = PREWARM.enabled;
 /** Bumped on every show, so a hide animation cannot hide a newer card. */
 let showSeq = 0;
 let warmShows = 0;
+/** 0.13.0: fallback close after a successful answer (host owns the real one). */
+let answerHideTimer = null;
 
 function writeLine(line) {
   try {
@@ -483,7 +511,7 @@ function primaryWorkArea() {
     return screen.getPrimaryDisplay().workArea;
   } catch (err) {
     logError('getPrimaryDisplay', err);
-    return { x: 0, y: 0, width: CARD_WIDTH, height: CARD_HEIGHT + CARD_MARGIN };
+    return { x: 0, y: 0, width: CARD_WIDTH, height: CARD_HEIGHT_NOTIFY + CARD_MARGIN };
   }
 }
 
@@ -596,6 +624,11 @@ function clearHideTimer() {
   if (hideTimer) {
     clearTimeout(hideTimer);
     hideTimer = null;
+  }
+  // A fresh show cancels any pending answer-fallback close as well.
+  if (answerHideTimer) {
+    clearTimeout(answerHideTimer);
+    answerHideTimer = null;
   }
 }
 
@@ -742,6 +775,11 @@ function sendPayload(data) {
 /** The renderer's shape. Identical keys for the cold and the warm path. */
 function rendererPayload(source, theme) {
   const count = Number(source?.count);
+  const interactive =
+    source?.interactive && typeof source?.interactive === 'object' && !Array.isArray(source?.interactive)
+      ? source.interactive
+      : null;
+  const stack = Number(source?.stackCount);
   return {
     title: typeof source?.title === 'string' ? source.title : '',
     body: typeof source?.body === 'string' ? source.body : '',
@@ -749,6 +787,10 @@ function rendererPayload(source, theme) {
     count: Number.isFinite(count) ? Math.max(0, Math.trunc(count)) : 1,
     ttlMs: normalizeTtl(source?.ttlMs),
     theme,
+    // 0.13.0 interactive passthrough: the host whitelist travels verbatim; the
+    // renderer re-checks kind+actions before showing any button.
+    interactive,
+    stackCount: Number.isFinite(stack) ? Math.max(0, Math.trunc(stack)) : 0,
   };
 }
 
@@ -777,8 +819,17 @@ function showWarm(message) {
     return;
   }
 
-  // Before the reveal: the first frame the user sees is already in place.
+  // 0.13.0: the two heights split by answerability; resize before the reveal so
+  // the first frame is already the right shape (one setSize, never animated).
   const placement = placementFor(anchorRect);
+  try {
+    const size = sizeForWorkArea(placement.workArea ?? null);
+    mainWindow.setSize(size.width, size.height ?? heightFor(payload.kind), false);
+  } catch (err) {
+    logError('setSize', err);
+  }
+
+  // Before the reveal: the first frame the user sees is already in place.
   try {
     const point = placeCard(placement.workArea);
     mainWindow.setPosition(point.x, point.y, false);
@@ -934,10 +985,14 @@ function startPipeServer() {
 function buildWindow() {
   const anchorRect = normalizeRect(payload?.anchorRect);
   const point = placeCard(workAreaFor(anchorRect));
+  // 0.13.0: window height follows the kind; a narrow work area also downgrades
+  // the width back to the 0.12.0 footprint.
+  const coldSize = sizeForWorkArea(workAreaFor(anchorRect));
+  const coldHeight = coldSize.height ?? heightFor(payload?.kind);
 
   const win = new BrowserWindow({
-    width: CARD_WIDTH,
-    height: CARD_HEIGHT,
+    width: coldSize.width,
+    height: coldHeight,
     frame: false,
     transparent: true,
     backgroundColor: '#00000000',
@@ -1043,6 +1098,10 @@ function buildWindow() {
     ttlMs: String(ttlMs),
     // Deterministic theme, same attribute the warm path writes over IPC.
     theme: currentTheme,
+    // 0.13.0 interactive passthrough (cold path): JSON-encoded, the renderer
+    // parses it back. `null` = guide/pure-notification card.
+    interactive: JSON.stringify(payload?.interactive ?? null),
+    stackCount: String(Number.isFinite(Number(payload?.stackCount)) ? Math.max(0, Math.trunc(Number(payload.stackCount))) : 0),
   };
   mark('loadFileCallMs');
   win.loadFile(INDEX_HTML, { query }).catch((err) => {
@@ -1079,6 +1138,29 @@ ipcMain.on('card:hover-out', (event) => {
   if (!isOurSender(event) || closing) return;
   hovering = false;
   if (revealed) scheduleClose(HOVER_LEAVE_GRACE_MS);
+});
+
+// 0.13.0: the renderer sent an answer. Echo it to the host as the new stdout
+// event (design §9.4), ack the renderer, and start the 1.4s host-hide window.
+// main.cjs itself never hides first: the host owns the close decision, this
+// timer is only the fallback that guarantees the card does not linger if the
+// host misses the line.
+ipcMain.on('card:answer', (event, choice) => {
+  if (!isOurSender(event) || closing) return;
+  if (typeof choice !== 'string' || !ANSWER_CHOICES.has(choice)) return;
+  writeLine(`answered choice=${choice}`);
+  try {
+    event.sender.send('card:answer-ack', { ok: true, choice });
+  } catch (err) {
+    logError('answer-ack', err);
+  }
+  if (!answerHideTimer) {
+    answerHideTimer = setTimeout(() => {
+      answerHideTimer = null;
+      closeCard('answered');
+    }, ANSWER_HIDE_DELAY_MS);
+    answerHideTimer.unref?.();
+  }
 });
 
 app.on('window-all-closed', () => app.quit());

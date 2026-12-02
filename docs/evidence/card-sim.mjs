@@ -293,7 +293,7 @@ function makeCard(overrides = {}) {
 {
   check('constants: DEFAULT_TTL_MS = 8000', DEFAULT_TTL_MS === 8000 && constants.DEFAULT_TTL_MS === 8000, String(DEFAULT_TTL_MS));
   check('constants: hover grace = 3000', constants.HOVER_LEAVE_GRACE_MS === 3000, String(constants.HOVER_LEAVE_GRACE_MS));
-  check('constants: card is 380x120, margin 16', constants.CARD_WIDTH === 380 && constants.CARD_HEIGHT === 120 && constants.CARD_MARGIN === 16, JSON.stringify(constants));
+  check('constants: card is 420 wide, 152/132 tall, margin 16 (0.13.0)', constants.CARD_WIDTH === 420 && constants.CARD_HEIGHT_ANSWER === 152 && constants.CARD_HEIGHT_NOTIFY === 132 && constants.CARD_MARGIN === 16, JSON.stringify(constants));
 
   const { card, fake } = makeCard({ options: { ttlMs: undefined } });
   card.show({ title: 'default ttl' });
@@ -305,20 +305,25 @@ function makeCard(overrides = {}) {
 
 // --- 8: geometry follows the work area (multi-monitor offsets) ---------------
 {
-  // 0.3.2: the size argument follows the real constants (380x120), so a future
-  // size change shows up here instead of silently passing on stale numbers.
-  const size = { width: constants.CARD_WIDTH, height: constants.CARD_HEIGHT };
+  // 0.3.2: the size argument follows the real constants; 0.13.0 makes the
+  // answerable card 420x152 and the notify card 420x132.
+  const size = { width: constants.CARD_WIDTH, height: constants.CARD_HEIGHT_ANSWER };
   const primary = placeCard({ x: 0, y: 0, width: 1920, height: 1040 }, size, 16);
-  check('geometry: primary bottom-right', primary.x === 1524 && primary.y === 904, JSON.stringify(primary));
+  check('geometry: primary bottom-right', primary.x === 1484 && primary.y === 872, JSON.stringify(primary));
 
   const secondary = placeCard({ x: 1920, y: 0, width: 1920, height: 1040 }, size, 16);
-  check('geometry: secondary monitor keeps its x offset', secondary.x === 3444 && secondary.y === 904, JSON.stringify(secondary));
+  check('geometry: secondary monitor keeps its x offset', secondary.x === 3404 && secondary.y === 872, JSON.stringify(secondary));
 
   const left = placeCard({ x: -1920, y: 0, width: 1920, height: 1040 }, size, 16);
-  check('geometry: negative origin display', left.x === -396 && left.y === 904, JSON.stringify(left));
+  check('geometry: negative origin display', left.x === -436 && left.y === 872, JSON.stringify(left));
 
   const tiny = placeCard({ x: 0, y: 0, width: 100, height: 50 }, size, 16);
   check('geometry: clamps into a tiny work area', tiny.x === 0 && tiny.y === 0, JSON.stringify(tiny));
+
+  // 0.13.0: the notify height is 132 (question / completion / other).
+  const sizeNotify = { width: constants.CARD_WIDTH, height: constants.CARD_HEIGHT_NOTIFY };
+  const primaryNotify = placeCard({ x: 0, y: 0, width: 1920, height: 1040 }, sizeNotify, 16);
+  check('geometry: notify height 132 keeps the same anchor', primaryNotify.x === 1484 && primaryNotify.y === 892, JSON.stringify(primaryNotify));
 }
 
 // --- 9: click line focuses through the callback, then kills -----------------
@@ -619,6 +624,9 @@ function makeCard(overrides = {}) {
     setAlwaysOnTop() {}
     setMenuBarVisibility() {}
     setPosition() {}
+    setSize(width, height, animate) {
+      calls.push({ type: 'set-size', width, height, animate });
+    }
     isDestroyed() {
       return false;
     }
@@ -867,7 +875,7 @@ function makeFakePrewarm(overrides = {}) {
     return true;
   };
 
-  return { prewarm, fake, sockets, connectCalls, timers, clock, child, say, pending, fire };
+  return { prewarm, fake, sockets, connectCalls, timers, clock, connectImpl, child, say, pending, fire };
 }
 
 /** Bring a fake resident all the way to "connected". */
@@ -1234,6 +1242,368 @@ function connectFake(h, pipe = '\\\\.\\pipe\\dsh-notice-helper-card-4321-1') {
   );
 }
 
+// --- 21c: interactive answer pipeline in the renderer (0.13.0) ---------------
+// The floating card is answerable only when the host whitelisted actions in
+// the payload. Buttons arm after 700ms, the answer travels as a single choice
+// string, an ack promotes sending → success, silence promotes sending → the
+// failure-feedback line. All of it stays textContent-only.
+{
+  const vm = createRequire(import.meta.url)('node:vm');
+  const RENDERER_PATH = fileURLToPath(new URL('../../packages/dsh-notice-helper/assets/card/renderer.js', import.meta.url));
+  const INDEX_PATH = fileURLToPath(new URL('../../packages/dsh-notice-helper/assets/card/index.html', import.meta.url));
+  const CSS_PATH = fileURLToPath(new URL('../../packages/dsh-notice-helper/assets/card/card.css', import.meta.url));
+
+  const makeEl = (id) => {
+    const el = {
+      id,
+      dataset: {},
+      textContent: '',
+      hidden: true,
+      disabled: false,
+      offsetWidth: 0,
+      style: { setProperty: () => {} },
+      classList: {
+        _set: new Set(),
+        add(c) { this._set.add(c); },
+        remove(c) { this._set.delete(c); },
+        contains(c) { return this._set.has(c); },
+        toggle(c, on) { on ? this._set.add(c) : this._set.delete(c); },
+      },
+      attrs: {},
+      listeners: {},
+    };
+    el.setAttribute = (name, value) => { el.attrs[name] = String(value); };
+    el.getAttribute = (name) => el.attrs[name] ?? null;
+    el.addEventListener = (type, fn) => {
+      el.listeners[type] = el.listeners[type] || [];
+      el.listeners[type].push(fn);
+    };
+    return el;
+  };
+  const els = {};
+  for (const id of ['card', 'title', 'body', 'cmdSummary', 'label', 'stackWrap', 'stackBadge', 'hint', 'actions', 'approve', 'reject', 'answerStatus', 'ttl', 'close']) {
+    els[id] = makeEl(id);
+  }
+  let payloadListener = null;
+  let ackListener = null;
+  const answers = [];
+  const apiCalls = [];
+  const sandboxWindow = {
+    location: { search: '' },
+    DshCardTheme: { applyThemeAttr: () => {} },
+    card: {
+      onPayload: (fn) => { payloadListener = fn; },
+      onAnswerAck: (fn) => { ackListener = fn; },
+      answer: (choice) => { answers.push(choice); },
+      click: () => apiCalls.push('click'),
+      close: () => apiCalls.push('close'),
+      hoverIn: () => apiCalls.push('hoverIn'),
+      hoverOut: () => apiCalls.push('hoverOut'),
+      expand: () => apiCalls.push('expand'),
+      collapse: () => apiCalls.push('collapse'),
+    },
+  };
+  const context = vm.createContext({
+    window: sandboxWindow,
+    document: { getElementById: (id) => els[id] },
+    URLSearchParams,
+    Element: function Element() {
+      // Mirror the real DOM: every click target carries closest().
+      this.closest = (selector) => null;
+    },
+    setTimeout,
+    clearTimeout,
+  });
+  const fire = (el, type, event = { stopPropagation: () => {} }) => {
+    for (const fn of el.listeners[type] ?? []) fn(event);
+  };
+  const actionsVisible = () => els.actions.hidden === false;
+  const approveDisabled = () => els.approve.disabled === true;
+
+  const html13 = readFileSync(INDEX_PATH, 'utf8');
+  const css13 = readFileSync(CSS_PATH, 'utf8');
+  check(
+    '0.13.0 index.html declares the interactive nodes',
+    ['actions', 'approve', 'reject', 'cmdSummary', 'stackBadge', 'answerStatus'].every((id) => html13.includes(`id="${id}"`)),
+    'ids present',
+  );
+  const stripComments = (text) => text.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
+  check('0.13.0 index.html never calls innerHTML outside comments', !stripComments(html13).includes('innerHTML'), 'no innerHTML outside comments');
+  check('0.13.0 renderer.js never calls innerHTML outside comments', !stripComments(readFileSync(RENDERER_PATH, 'utf8')).includes('innerHTML'), 'no innerHTML outside comments');
+  check(
+    '0.13.0 card.css ships the answer-state styles',
+    css13.includes('answer-spin') && css13.includes('is-sending') && css13.includes('is-result') && css13.includes('ttl-done'),
+    'answer state selectors',
+  );
+
+  // Cold entry with a whitelisted approval payload (URLSearchParams path).
+  // NOTE: the renderer registers its DOM listeners on every execution, so it
+  // must run exactly ONCE per sandbox — the cold path here and the warm path
+  // later share this single instance (real Electron behaves the same way: one
+  // document, one listener set).
+  sandboxWindow.location.search = `?title=t&kind=approval&count=1&theme=system&interactive=${encodeURIComponent(JSON.stringify({ actions: ['allow', 'reject'] }))}&stackCount=3`;
+  vm.runInContext(readFileSync(RENDERER_PATH, 'utf8'), context, { filename: RENDERER_PATH });
+  check('0.13.0 cold approval arms the action area', actionsVisible() && els.approve.textContent === '允许一次' && els.reject.textContent === '拒绝', `${els.approve.textContent}/${els.reject.textContent}`);
+  check('0.13.0 buttons start disabled for the 700ms delay', approveDisabled() && els.reject.disabled === true, String(approveDisabled()));
+  check('0.13.0 stack badge renders +N at stackCount 3', els.stackBadge.hidden === false && els.stackBadge.textContent === '+3', `${els.stackBadge.hidden}/${els.stackBadge.textContent}`);
+  await tick(720);
+  check('0.13.0 buttons arm after the 700ms delay', approveDisabled() === false, String(approveDisabled()));
+  fire(els.approve, 'click');
+  check('0.13.0 approve click sends the allowed-once choice', answers[0] === 'allowed-once', JSON.stringify(answers));
+  check('0.13.0 sending state marks the action area', els.actions.classList.contains('is-sending') === true, 'is-sending');
+  check('0.13.0 a second click while sending is ignored', answers.length === 1, JSON.stringify(answers));
+  ackListener({ ok: true, choice: 'allowed-once' });
+  check('0.13.0 ack promotes sending to the success result', els.actions.classList.contains('is-result') === true && els.actions.dataset.result === 'approve', String(els.actions.dataset.result));
+  check('0.13.0 success switches the ttl bar to the green done state', els.ttl.classList.contains('is-done-approve') === true, 'is-done-approve');
+  fire(els.reject, 'click');
+  check('0.13.0 clicks on a finished card do not answer again', answers.length === 1, JSON.stringify(answers));
+
+  // Fresh run: silence past the 800ms timeout degrades to the failure line.
+  payloadListener({ title: 't2', kind: 'approval', count: 1, theme: 'system', interactive: { actions: ['allow', 'reject'] } });
+  await tick(720);
+  fire(els.approve, 'click');
+  check('0.13.0 warm payload keeps the answerable state', answers.length === 2, JSON.stringify(answers));
+  check('0.13.0 sending state hides the guide hint', els.hint.hidden === true, String(els.hint.hidden));
+  await tick(850);
+  check('0.13.0 ack timeout lands in the failure-feedback state', els.answerStatus.hidden === false && els.answerStatus.textContent.includes('应答失败'), els.answerStatus.textContent);
+  check('0.13.0 failure re-arms the buttons for a retry', approveDisabled() === false, String(approveDisabled()));
+  fire(els.reject, 'click');
+  check('0.13.0 reject after failure sends the rejected choice', answers[2] === 'rejected', JSON.stringify(answers));
+
+  // Plan-review carries its own verbs and labels.
+  payloadListener({ title: 'p', kind: 'plan-review', interactive: { actions: ['approve', 'decline'] } });
+  check('0.13.0 plan-review relabels the buttons verbatim', els.approve.textContent === '同意执行' && els.reject.textContent === '需要修改', `${els.approve.textContent}/${els.reject.textContent}`);
+  await tick(720);
+  fire(els.approve, 'click');
+  check('0.13.0 plan-review approve answers approve', answers[3] === 'approve', JSON.stringify(answers));
+  payloadListener({ title: 'p2', kind: 'plan-review', interactive: { actions: ['approve', 'decline'] } });
+  await tick(720);
+  fire(els.reject, 'click');
+  check('0.13.0 plan-review reject answers decline', answers[4] === 'decline', JSON.stringify(answers));
+
+  // Question kind stays a pure guide card even if actions leaked in.
+  payloadListener({ title: 'q', kind: 'question', interactive: { actions: ['allow', 'reject'] } });
+  check('0.13.0 question with leaked actions still hides the buttons', actionsVisible() === false, String(els.actions.hidden));
+
+  // Approval without the interactive whitelist falls back to the plain card.
+  payloadListener({ title: 'p3', kind: 'approval' });
+  check('0.13.0 approval without actions renders the legacy card', actionsVisible() === false && els.stackBadge.hidden === true, String(els.actions.hidden));
+
+  // Command summary: approval bodies split on the first newline.
+  payloadListener({ title: 'c', kind: 'approval', body: 'npm install left-pad\n确认执行吗', interactive: { actions: ['allow', 'reject'] } });
+  check('0.13.0 approval body first line becomes the mono command summary', els.cmdSummary.hidden === false && els.cmdSummary.textContent === 'npm install left-pad', els.cmdSummary.textContent);
+  check('0.13.0 approval body remainder stays in the body line', els.body.textContent === '确认执行吗', els.body.textContent);
+  payloadListener({ title: 'c2', kind: 'approval', body: 'single line, no command', interactive: { actions: ['allow', 'reject'] } });
+  check('0.13.0 single-line approval body keeps the summary hidden', els.cmdSummary.hidden === true, String(els.cmdSummary.hidden));
+
+  // Stack badge disappears below the +2 threshold.
+  payloadListener({ title: 's1', kind: 'approval', stackCount: 1 });
+  check('0.13.0 stackCount 1 hides the badge', els.stackBadge.hidden === true, String(els.stackBadge.hidden));
+
+  // Click routing: clicks inside #actions must NOT bubble into return-to-DSH.
+  // closest() is exercised on the real target object (Element stub above).
+  payloadListener({ title: 'r', kind: 'approval', interactive: { actions: ['allow', 'reject'] } });
+  const insideTarget = new context.Element();
+  insideTarget.closest = (sel) => (sel === '#actions' ? insideTarget : null);
+  const insideEvent = { target: insideTarget, stopPropagation: () => {} };
+  const callsBefore = apiCalls.length;
+  fire(els.card, 'click', insideEvent);
+  check('0.13.0 clicks inside #actions never reach return-to-DSH', apiCalls.length === callsBefore, JSON.stringify(apiCalls.slice(callsBefore)));
+  fire(els.card, 'click', { target: new context.Element(), stopPropagation: () => {} });
+  check('0.13.0 blank-area clicks still return to DSH', apiCalls.length === callsBefore + 1, JSON.stringify(apiCalls.slice(callsBefore)));
+
+  // Hover expand wiring: 400ms dwell → expand, leave → collapse.
+  payloadListener({ title: 'h', kind: 'question' });
+  const expandCallsBefore = apiCalls.filter((c) => c === 'expand').length;
+  fire(els.card, 'mouseenter');
+  await tick(430);
+  check('0.13.0 a 400ms hover dwell expands the card', apiCalls.filter((c) => c === 'expand').length === expandCallsBefore + 1, JSON.stringify(apiCalls.filter((c) => c === 'expand')));
+  fire(els.card, 'mouseleave');
+  check('0.13.0 mouse leave collapses immediately', apiCalls.includes('collapse') === true, JSON.stringify(apiCalls));
+
+  check('0.13.0 answers recorded so far are all strings', answers.every((a) => typeof a === 'string'), JSON.stringify(answers));
+}
+
+// --- 21d: host-side answer plumbing (buildInteractiveField / answered line) --
+{
+  const { buildInteractiveField, parseAnsweredLine } = await import('../../packages/dsh-notice-helper/lib/card.js');
+
+  const approval = buildInteractiveField('approval', null);
+  check('0.13.0 host whitelist: approval actions [allow, reject]', JSON.stringify(approval) === JSON.stringify({ actions: ['allow', 'reject'] }), JSON.stringify(approval));
+  const plan = buildInteractiveField('plan-review', 'sess-1');
+  check('0.13.0 host whitelist: plan-review actions [approve, decline] + sessionId', plan?.actions?.[0] === 'approve' && plan?.actions?.[1] === 'decline' && plan?.sessionId === 'sess-1', JSON.stringify(plan));
+  check('0.13.0 host whitelist: question is a guide card (no field)', buildInteractiveField('question', null) === undefined, String(buildInteractiveField('question', null)));
+  check('0.13.0 host whitelist: other kinds get nothing', buildInteractiveField('other', null) === undefined, String(buildInteractiveField('other', null)));
+  check('0.13.0 host whitelist: unknown kind falls back to other', buildInteractiveField('mystery', null) === undefined, String(buildInteractiveField('mystery', null)));
+  const longSession = 's'.repeat(200);
+  check('0.13.0 host whitelist: sessionId clamped to 120 chars', (buildInteractiveField('approval', longSession)?.sessionId ?? '').length === 120, String((buildInteractiveField('approval', longSession)?.sessionId ?? '').length));
+
+  for (const [line, expected] of [
+    ['answered choice=allowed-once', { choice: 'allowed-once', ok: true }],
+    ['answered choice=rejected', { choice: 'rejected', ok: true }],
+    ['answered choice=approve', { choice: 'approve', ok: true }],
+    ['answered choice=decline', { choice: 'decline', ok: true }],
+    ['  answered choice=decline  ', { choice: 'decline', ok: true }],
+    ['answered choice=nuke', { choice: 'nuke', ok: false }],
+    ['answered choice=', { choice: '', ok: false }],
+    ['answered', null],
+    ['click', null],
+  ]) {
+    const got = parseAnsweredLine(line);
+    check(`0.13.0 parseAnsweredLine ${JSON.stringify(line)}`, JSON.stringify(got) === JSON.stringify(expected), JSON.stringify(got));
+  }
+}
+
+// --- 21e: buildOutbound passthrough + recordAnswered lifecycle (0.13.0) ------
+{
+  const makeHarness = (extra = {}) => {
+    const fake = makeFakeSpawn();
+    const card = createCard({
+      log: () => {},
+      spawnImpl: fake.spawnImpl,
+      existsSyncImpl: () => true,
+      env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+      homedirImpl: () => '/tmp/home',
+      resourcesPath: '/tmp/resources',
+      answerHideDelayMs: 12,
+      ...extra,
+    });
+    return { card, fake };
+  };
+
+  {
+    const { card, fake } = makeHarness();
+    card.show({ title: 'a', kind: 'approval', interactive: { actions: ['allow', 'reject'] } });
+    const payload = decodePayloadArg(lastSpawn(fake)?.args);
+    check('0.13.0 buildOutbound passes a whitelisted interactive through', JSON.stringify(payload?.interactive) === JSON.stringify({ actions: ['allow', 'reject'] }), JSON.stringify(payload?.interactive));
+    card.close('dispose');
+  }
+  {
+    const { card, fake } = makeHarness();
+    card.show({ title: 'b', kind: 'approval', interactive: { actions: ['nuke'] } });
+    check('0.13.0 buildOutbound drops non-whitelisted actions', !('interactive' in (decodePayloadArg(lastSpawn(fake)?.args) ?? {})), JSON.stringify(decodePayloadArg(lastSpawn(fake)?.args)?.interactive ?? null));
+    card.close('dispose');
+  }
+  {
+    const { card, fake } = makeHarness();
+    card.show({ title: 'c', kind: 'approval', interactive: { actions: [] } });
+    check('0.13.0 buildOutbound drops empty action lists', !('interactive' in (decodePayloadArg(lastSpawn(fake)?.args) ?? {})), 'dropped');
+    card.close('dispose');
+  }
+  {
+    const { card, fake } = makeHarness();
+    card.show({ title: 'd', kind: 'question', interactive: { actions: ['allow', 'reject'] } });
+    check('0.13.0 buildOutbound drops interactive on non-answerable kinds', !('interactive' in (decodePayloadArg(lastSpawn(fake)?.args) ?? {})), 'dropped');
+    card.close('dispose');
+  }
+  {
+    const { card, fake } = makeHarness();
+    card.show({ title: 'e', kind: 'approval', interactive: 'allow' });
+    check('0.13.0 buildOutbound drops non-object interactive', !('interactive' in (decodePayloadArg(lastSpawn(fake)?.args) ?? {})), 'dropped');
+    card.close('dispose');
+  }
+  {
+    const { card, fake } = makeHarness();
+    card.show({ title: 'f', kind: 'plan-review', stackCount: 2 });
+    check('0.13.0 buildOutbound carries stackCount at 2+', decodePayloadArg(lastSpawn(fake)?.args)?.stackCount === 2, JSON.stringify(decodePayloadArg(lastSpawn(fake)?.args)?.stackCount));
+    card.close('dispose');
+  }
+  {
+    const { card, fake } = makeHarness();
+    card.show({ title: 'g', kind: 'approval', stackCount: 1 });
+    check('0.13.0 buildOutbound omits stackCount below 2', !('stackCount' in (decodePayloadArg(lastSpawn(fake)?.args) ?? {})), 'omitted');
+    card.close('dispose');
+  }
+  {
+    const { card, fake } = makeHarness();
+    card.show({ title: 'h', kind: 'approval', stackCount: '3' });
+    check('0.13.0 buildOutbound drops non-numeric stackCount', !('stackCount' in (decodePayloadArg(lastSpawn(fake)?.args) ?? {})), 'dropped');
+    card.close('dispose');
+  }
+
+  // A cold answered line records lastAnswer and schedules the host-side hide.
+  {
+    const { card, fake } = makeHarness();
+    card.show({ title: 'ans', kind: 'approval' });
+    const child = fake.children.at(-1);
+    child.stdout.write('answered choice=allowed-once\n');
+    await tick(5);
+    const recorded = card.status().lastAnswer;
+    check('0.13.0 cold answered line records lastAnswer', recorded?.choice === 'allowed-once' && recorded?.ok === true && typeof recorded?.at === 'number' && recorded?.latencyMs >= 0, JSON.stringify(recorded));
+    await tick(30);
+    check('0.13.0 success answer schedules the 1.4s host-side hide', card.status().lastCard?.visible === false, JSON.stringify(card.status().lastCard?.visible));
+    check('0.13.0 the cold child exits after the answer hide window', child.killed === true, String(child.killed));
+    card.close('dispose');
+  }
+  {
+    const { card, fake } = makeHarness();
+    card.show({ title: 'bad', kind: 'approval' });
+    const child = fake.children.at(-1);
+    child.stdout.write('answered choice=nuke\n');
+    await tick(5);
+    const recorded = card.status().lastAnswer;
+    check('0.13.0 an unknown choice records ok:false', recorded?.choice === 'nuke' && recorded?.ok === false, JSON.stringify(recorded));
+    await tick(30);
+    check('0.13.0 an invalid choice does not hide the card', card.status().lastCard?.visible === true, String(card.status().lastCard?.visible));
+    card.close('dispose');
+  }
+}
+
+// --- 21f: warm answered line closes through the resident pipe (0.13.0) -------
+{
+  // Host-side wiring: drive lib/prewarm through makeFakePrewarm (the same
+  // harness section 18/20 use), because lib/card.js imports createPrewarm
+  // statically — a Module._load patch never sees it.
+  const h = makeFakePrewarm();
+  const card = createCard({
+    log: () => {},
+    spawnImpl: h.fake.spawnImpl,
+    existsSyncImpl: () => true,
+    env: { DSH_NOTICE_ELECTRON: 'C:\\env\\electron.exe', ELECTRON_RUN_AS_NODE: '1' },
+    homedirImpl: () => 'C:\\Users\\tester',
+    resourcesPath: 'C:\\res',
+    prewarm: true,
+    prewarmIdleMs: 60000,
+    answerHideDelayMs: 12,
+    prewarmOptions: {
+      connectImpl: h.connectImpl,
+      resolveElectron: () => ({ ok: true, path: 'C:\\env\\electron.exe', source: 'env' }),
+      now: () => h.clock.now,
+      hostPid: 4321,
+      timers: {
+        set(fn, ms) {
+          const entry = { fn, ms, cancelled: false };
+          h.timers.push(entry);
+          return entry;
+        },
+        clear(handle) {
+          if (handle) handle.cancelled = true;
+        },
+      },
+    },
+  });
+  card.warm();
+  const socket = connectFake(h);
+  card.show({ title: 'w', kind: 'plan-review', interactive: { actions: ['approve', 'decline'] } });
+  const warmLine = JSON.parse(socket.written.trim().split('\n').pop());
+  check('0.13.0 warm show rides the resident pipe', warmLine.op === 'show' && warmLine.kind === 'plan-review', JSON.stringify(warmLine));
+  check('0.13.0 warm show carries the whitelisted interactive', JSON.stringify(warmLine.interactive) === JSON.stringify({ actions: ['approve', 'decline'] }), JSON.stringify(warmLine.interactive));
+
+  // The answered line reaches the host over the pipe; the card stays visible
+  // until the host's own hide timer fires.
+  h.say('shown mode=warm shownMs=4 sendMs=1 pipeConnectMs=2 rssMb=40 sent=1');
+  h.say('answered choice=approve');
+  const warmAnswer = card.status().lastAnswer;
+  check('0.13.0 warm answered line records lastAnswer', warmAnswer?.choice === 'approve' && warmAnswer?.ok === true && warmAnswer?.latencyMs >= 0, JSON.stringify(warmAnswer));
+  check('0.13.0 warm answered keeps the card visible during the hide window', card.status().lastCard?.visible === true, String(card.status().lastCard?.visible));
+  // The hide timer is a real host-side setTimeout (card.js recordAnswered),
+  // not a prewarm-harness timer, so it fires on the live event loop.
+  await tick(30);
+  check('0.13.0 the hide timer asks the resident to close', socket.written.includes('"op":"close"'), socket.written.slice(-60));
+  check('0.13.0 the warm card reports hidden after the close', card.status().lastCard?.visible === false, String(card.status().lastCard?.visible));
+  h.prewarm.dispose();
+}
+
 // --- 22: main.cjs in prewarm mode (pipe server + warm show) ------------------
 // The same fake-electron trick as section 16, plus a fake `node:net` so the
 // resident's pipe is driven without touching a real one.
@@ -1277,6 +1647,9 @@ function connectFake(h, pipe = '\\\\.\\pipe\\dsh-notice-helper-card-4321-1') {
     setMenuBarVisibility() {}
     setPosition(position) {
       this.position = position;
+    }
+    setSize(width, height, animate) {
+      calls.push({ type: 'set-size', width, height, animate });
     }
     isDestroyed() {
       return false;
@@ -1527,6 +1900,9 @@ function connectFake(h, pipe = '\\\\.\\pipe\\dsh-notice-helper-card-4321-1') {
       setMenuBarVisibility() {}
       setPosition(position) {
         this.position = position;
+      }
+      setSize(width, height, animate) {
+        calls.push({ type: 'set-size', width, height, animate });
       }
       isDestroyed() {
         return false;

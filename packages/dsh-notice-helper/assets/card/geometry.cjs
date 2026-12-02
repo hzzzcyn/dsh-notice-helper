@@ -8,7 +8,7 @@
 // file): the "is this rectangle a real window position?" rule must be identical
 // on both sides, or the presenter would accept an anchor the card then throws
 // away.
-const { CARD_HEIGHT, CARD_MARGIN, CARD_WIDTH } = require('./constants.cjs');
+const { CARD_HEIGHT_NOTIFY, CARD_MARGIN, CARD_WIDTH } = require('./constants.cjs');
 
 /**
  * Anything smaller than this is not a window: a minimized window answers
@@ -34,9 +34,9 @@ function placeCard(workArea, size = {}, margin = CARD_MARGIN) {
   const x0 = finite(area.x, 0);
   const y0 = finite(area.y, 0);
   const areaWidth = Math.max(0, finite(area.width, CARD_WIDTH));
-  const areaHeight = Math.max(0, finite(area.height, CARD_HEIGHT));
+  const areaHeight = Math.max(0, finite(area.height, CARD_HEIGHT_NOTIFY));
   const width = Math.max(1, finite(size.width, CARD_WIDTH));
-  const height = Math.max(1, finite(size.height, CARD_HEIGHT));
+  const height = Math.max(1, finite(size.height, CARD_HEIGHT_NOTIFY));
   const gap = Math.max(0, finite(margin, CARD_MARGIN));
 
   // Clamp to the work-area origin when the card is larger than the screen.

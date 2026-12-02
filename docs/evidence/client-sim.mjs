@@ -37,7 +37,11 @@ const eventOf = (entry) => {
     return null;
   }
 };
-const realCalls = () => posted.filter((entry) => eventOf(entry) !== 'page-report');
+// 0.13.0: the card answer bridge polls GET /status once a second; those
+// calls carry no body, so eventOf() already returns null for them. Exclude
+// them explicitly the same way page-report is excluded.
+const isStatusPoll = (entry) => entry.url === '/dsh-notice-helper/status' && entry.options.method !== 'POST';
+const realCalls = () => posted.filter((entry) => eventOf(entry) !== 'page-report' && !isStatusPoll(entry));
 const reportBodies = () =>
   posted
     .filter((entry) => eventOf(entry) === 'page-report')
@@ -562,6 +566,91 @@ check(
     statusStore.listenerCount() === 0,
     `listeners=${statusStore.listenerCount()}`,
   );
+}
+
+// --- case 7: card answer bridge (0.13.0) -------------------------------------
+// The bridge polls GET /status for card.lastAnswer and hands each fresh answer
+// to the matching pending interaction. Drive it with a scripted fetch + a real
+// pending store, all timings on the live event loop (poll = 1000ms).
+{
+  const test = captured.factory(() => {
+    throw new Error('client half must not require() anything');
+  }).__test;
+  const answers = [];
+  const answerLog = (choice) => answers.push(choice);
+  let pendingMap7 = new Map([
+    ['s9', new Map([['approval:9', { key: 'approval:9', kind: 'approval', answer: answerLog }]])],
+  ]);
+  const store7 = makeStore(() => pendingMap7);
+  const ctx7 = {
+    uiSession: { pendingInteractions: store7 },
+    sessions: {
+      list: makeStore(() => ({ ids: ['s9'], byId: { s9: { id: 's9', title: '卡答桥' } } })),
+    },
+  };
+  const postedBefore = posted.length;
+  const originalFetch = globalThis.fetch;
+  let lastAnswer = { choice: 'allowed-once', at: 7000, latencyMs: 5, ok: true };
+  globalThis.fetch = (url, options) => {
+    if (String(url).endsWith('/status')) {
+      // Record it like the shared recorder would, then serve the scripted body.
+      posted.push({ url, options });
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ card: { lastAnswer: { ...lastAnswer } } }) });
+    }
+    return originalFetch(url, options);
+  };
+  const dispose7 = apply(ctx7);
+  await sleep(2400);
+  check('bridge delivers allowed-once to the approval pending', answers[0] === 'allowed-once', JSON.stringify(answers));
+  const bridgeReport = reportBodies().filter((entry) => entry.data?.stage === 'card-answer').at(-1);
+  check('bridge reports the delivered answer', bridgeReport?.data?.ok === true && bridgeReport?.data?.choice === 'allowed-once', JSON.stringify(bridgeReport?.data));
+  const pollsBefore = posted.slice(postedBefore).filter(isStatusPoll).length;
+  check('bridge polls /status at least twice', pollsBefore >= 2, String(pollsBefore));
+
+  // Same answer again (same at) must be deduped; a new at re-delivers.
+  await sleep(1400);
+  const dupCount = answers.length;
+  await sleep(1400);
+  check('same-at answers are deduped', answers.length === dupCount, `${answers.length}/${dupCount}`);
+  lastAnswer = { choice: 'rejected', at: 7100, latencyMs: 5, ok: true };
+  await sleep(2400);
+  check('a fresh at re-delivers the new choice', answers[1] === 'rejected', JSON.stringify(answers));
+
+  // plan-review carries the asker's own label verbatim.
+  pendingMap7 = new Map([
+    ['s9', new Map([[
+      'plan:1',
+      {
+        key: 'plan:1',
+        kind: 'plan-review',
+        review: { id: 'r1', question: 'q', plan: 'p', approve: { label: '同意执行' }, decline: { label: '需要修改' } },
+        answer: answerLog,
+      },
+    ]])],
+  ]);
+  store7.emit();
+  lastAnswer = { choice: 'approve', at: 7200, latencyMs: 5, ok: true };
+  await sleep(2400);
+  check(
+    'bridge answers plan-review with the verbatim approve label',
+    JSON.stringify(answers[2]) === JSON.stringify({ answers: [{ id: 'r1', selected: ['同意执行'] }] }),
+    JSON.stringify(answers[2]),
+  );
+
+  dispose7();
+  const pollsAtDispose = posted.slice(postedBefore).filter(isStatusPoll).length;
+  await sleep(1400);
+  const pollsAfter = posted.slice(postedBefore).filter(isStatusPoll).length;
+  check('bridge dispose stops the poll loop', pollsAfter - pollsAtDispose <= 1, `${pollsAtDispose} -> ${pollsAfter}`);
+
+  // Pure helpers: kind whitelist + hostile payloads.
+  check('bridge pure: question choices never match', test.matchAnswer({ kind: 'question', raw: {} }, { choice: 'approve', at: 1 }) .ok === false, 'question');
+  check(
+    'bridge pure: plan-review with a missing decline option refuses decline',
+    test.planReviewAnswerFor({ review: { id: 'r2', approve: { label: '同意执行' } } }, 'decline') === null,
+    'no-decline-option',
+  );
+  globalThis.fetch = originalFetch;
 }
 
 const failed = results.filter((r) => !r.ok);

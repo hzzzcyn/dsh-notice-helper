@@ -257,10 +257,20 @@ window.__ModuleLoader__.load({
           report(ctx, 'completion-error', { error: errText(err) });
           console.warn('[dsh-notice-helper] completion watcher failed; pending notifications unaffected', err);
         }
+        // 0.13.0: card answers -> pending.answer(). Isolated like the watcher
+        // above: a bridge failure must never touch the notification chain.
+        let offAnswerBridge = () => {};
+        try {
+          offAnswerBridge = installAnswerBridge(ctx);
+        } catch (err) {
+          report(ctx, 'answer-bridge-error', { error: errText(err) });
+          console.warn('[dsh-notice-helper] card answer bridge failed; notifications unaffected', err);
+        }
         return () => {
           offSettings();
           offNotifications();
           offCompletion();
+          offAnswerBridge();
         };
       } catch (err) {
         report(ctx, 'error', { error: errText(err) });
@@ -568,7 +578,10 @@ window.__ModuleLoader__.load({
       const kind = kindOf(value);
       if (!kind) return null;
       const id = value.key ?? value.rpcId ?? value.requestId ?? value.id ?? sessionId ?? 'unknown';
-      return { key: String(id), sessionId: sessionId ?? value.sessionId ?? null, kind };
+      // 0.13.0: keep the RAW pending object on the item (additive field). The
+      // card-answer bridge needs the real `answer()` instance; existing
+      // consumers only read key/sessionId/kind and are unaffected.
+      return { key: String(id), sessionId: sessionId ?? value.sessionId ?? null, kind, raw: value };
     }
 
     function kindOf(value) {
@@ -726,6 +739,175 @@ window.__ModuleLoader__.load({
     function bodyFor(kind, count) {
       const text = count > 1 ? `共 ${count} 项待确认` : KIND_BODY[kind] || KIND_BODY.other;
       return text.slice(0, MAX_BODY);
+    }
+
+    /*
+     * ===================== 卡片应答桥（0.13.0） =====================
+     * 桌面卡片上的「允许一次 / 拒绝 / 同意执行 / 需要修改」按钮最终通过
+     * 宿主 /status 的 card.lastAnswer 露出（stdout `answered choice=…`）。
+     * 这个 1 秒轮询器把该事件接回 ctx 里对应的 pending 实例：
+     *   approval     -> pending.answer('allowed-once' | 'rejected')
+     *   plan-review  -> pending.answer({answers:[{id, selected:[label]}]})
+     *                   （approve/decline 的 label 必须原样回传，不得改写）
+     * question / other 没有卡片应答通道，永不匹配。全链路不抛错。
+     */
+    const ANSWER_POLL_MS = 1000;
+    const CARD_ANSWER_ENDPOINT = '/dsh-notice-helper/status';
+    const CARD_LAST_ANSWER_KINDS = {
+      approval: new Set(['allowed-once', 'rejected']),
+      'plan-review': new Set(['approve', 'decline']),
+    };
+    /** Mirror of the host whitelist; a rejected choice keeps lastAnswer.ok=false. */
+    const CARD_ANSWER_CHOICES = new Set(['allowed-once', 'rejected', 'approve', 'decline']);
+
+    /**
+     * Pure: can this pending item be answered from the card? Only the two
+     * interactive kinds count, and only while a real answer() exists.
+     */
+    function answerableItem(item) {
+      if (!item || typeof item !== 'object') return false;
+      if (item.kind !== 'approval' && item.kind !== 'plan-review') return false;
+      return typeof item.raw?.answer === 'function';
+    }
+
+    /** Pure: classify a /status card.lastAnswer payload against an item. */
+    function matchAnswer(item, lastAnswer) {
+      if (!answerableItem(item)) return { ok: false };
+      if (!isAnswerPayload(lastAnswer)) return { ok: false };
+      const allowed = CARD_LAST_ANSWER_KINDS[item.kind];
+      if (!allowed.has(lastAnswer.choice)) return { ok: false };
+      if (item.sessionId && typeof lastAnswer.sessionId === 'string' && lastAnswer.sessionId) {
+        if (lastAnswer.sessionId !== item.sessionId) return { ok: false };
+      }
+      return { ok: true, choice: lastAnswer.choice };
+    }
+
+    /** Pure: shape check for the lastAnswer object surfaced by GET /status. */
+    function isAnswerPayload(value) {
+      return Boolean(value)
+        && typeof value === 'object'
+        && typeof value.choice === 'string'
+        && CARD_ANSWER_CHOICES.has(value.choice)
+        && typeof value.at === 'number';
+    }
+
+    /**
+     * Pure: build the plan-review answer payload. Approve/decline must carry
+     * the asker's own option label VERBATIM (asar contract); a missing
+     * decline option means the card's 需要修改 cannot be honoured.
+     */
+    function planReviewAnswerFor(raw, choice) {
+      const review = raw?.review;
+      if (!review || typeof review !== 'object') return null;
+      const option = choice === 'approve' ? review.approve : review.decline;
+      if (!option || typeof option !== 'object' || typeof option.label !== 'string' || !option.label) return null;
+      const id = typeof review.id === 'string' && review.id ? review.id : null;
+      if (!id) return null;
+      return { answers: [{ id: id, selected: [option.label] }] };
+    }
+
+    /** One guarded raw.answer(...) call; resolves {ok, error?} and never throws. */
+    function deliverAnswer(item, choice) {
+      return Promise.resolve()
+        .then(() => {
+          if (!answerableItem(item)) return { ok: false, error: 'not-answerable' };
+          if (item.kind === 'plan-review') {
+            const payload = planReviewAnswerFor(item.raw, choice);
+            if (!payload) return { ok: false, error: 'no-decline-option' };
+            return Promise.resolve(item.raw.answer(payload)).then(
+              () => ({ ok: true }),
+              (err) => ({ ok: false, error: errText(err) }),
+            );
+          }
+          return Promise.resolve(item.raw.answer(choice)).then(
+            () => ({ ok: true }),
+            (err) => ({ ok: false, error: errText(err) }),
+          );
+        })
+        .catch((err) => ({ ok: false, error: errText(err) }));
+    }
+
+    /**
+     * Poll GET /status for card.lastAnswer and hand each fresh answer to the
+     * matching pending interaction. Dedupes on `at` (host wall-clock). Runs
+     * for the page lifetime; dispose stops it.
+     */
+    function installAnswerBridge(ctx) {
+      let disposed = false;
+      let timer = null;
+      let inflight = false;
+      let lastAt = null;
+
+      const tick = async () => {
+        if (disposed || inflight) return;
+        inflight = true;
+        try {
+          const response = await fetch(CARD_ANSWER_ENDPOINT, { method: 'GET' });
+          let data = null;
+          try {
+            data = response && typeof response.json === 'function' ? await response.json() : null;
+          } catch {
+            data = null;
+          }
+          const lastAnswer = data?.card?.lastAnswer;
+          if (isAnswerPayload(lastAnswer) && lastAnswer.at !== lastAt) {
+            lastAt = lastAnswer.at;
+            const item = findAnswerTarget(ctx, lastAnswer);
+            if (item) {
+              const result = await deliverAnswer(item, lastAnswer.choice);
+              report(ctx, 'card-answer', {
+                ok: result.ok === true,
+                choice: lastAnswer.choice,
+                kind: item.kind,
+                error: result.error ?? null,
+              });
+            }
+          }
+        } catch {
+          // host unreachable: stay quiet, retry next tick
+        } finally {
+          inflight = false;
+        }
+      };
+
+      const loop = () => {
+        if (disposed) return;
+        timer = setTimeout(() => {
+          timer = null;
+          Promise.resolve(tick()).catch(() => {}).then(loop);
+        }, ANSWER_POLL_MS);
+      };
+
+      try {
+        loop();
+      } catch (err) {
+        console.warn('[dsh-notice-helper] answer bridge failed to start', err);
+        disposed = true;
+        return () => {};
+      }
+
+      return () => {
+        disposed = true;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+      };
+    }
+
+    /** Find the one pending interaction this card answer belongs to (never throws). */
+    function findAnswerTarget(ctx, lastAnswer) {
+      try {
+        const source = pickSource(ctx);
+        if (!source) return null;
+        const items = readItems(ctx, source) || [];
+        for (const item of items) {
+          if (matchAnswer(item, lastAnswer).ok) return item;
+        }
+      } catch {
+        return null;
+      }
+      return null;
     }
 
     // --- system notification fallback (host half degraded to `none`) ---------
@@ -1307,33 +1489,79 @@ window.__ModuleLoader__.load({
     };
 
     const UI = {
+      // 0.13.0 M3: 12 -> 16px root gap; the page header sits at the top.
       root: {
         display: 'flex',
         flexDirection: 'column',
-        gap: '12px',
+        gap: '16px',
         color: UI_COLORS.text,
         fontSize: '13px',
         lineHeight: '1.5',
         padding: '4px 0',
       },
+      // 0.13.0 M1: page header (icon badge + title/subtitle), hairline below.
+      pageHeader: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: '10px',
+        paddingBottom: '12px',
+        paddingTop: '12px',
+        paddingLeft: '4px',
+        paddingRight: '4px',
+        borderBottom: '1px solid ' + UI_COLORS.border,
+      },
+      headerBadge: {
+        width: '28px',
+        height: '28px',
+        borderRadius: '8px',
+        background: 'color-mix(in srgb, var(--dsw-alias-state-business-primary) 14%, transparent)',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        color: UI_COLORS.accent,
+        flex: '0 0 auto',
+      },
+      headerText: { display: 'flex', flexDirection: 'column', gap: '1px', minWidth: 0 },
+      headerTitle: { fontSize: '15px', fontWeight: 600, color: UI_COLORS.text, margin: 0, lineHeight: '20px' },
+      headerSubtitle: { fontSize: '12px', color: UI_COLORS.muted, lineHeight: '16px' },
       card: {
         display: 'flex',
         flexDirection: 'column',
         gap: '10px',
         border: '1px solid ' + UI_COLORS.border,
         borderRadius: '10px',
-        padding: '14px',
+        // 0.13.0 M3: 14px -> 16px 16px 14px.
+        padding: '16px 16px 14px',
         background: UI_COLORS.surface,
       },
       cardTitle: { fontSize: '13px', fontWeight: 600, color: UI_COLORS.text, margin: 0 },
       /** 分组卡片：标题行（组名 + 总开关）与展开后的细节块 */
       groupHead: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' },
-      groupTitle: { fontSize: '13px', fontWeight: 600, color: UI_COLORS.text, margin: 0 },
+      groupTitleWrap: { display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0 },
+      // 0.13.0 M3: group title keeps its 32px line; colour is set per on/off.
+      groupTitle: { fontSize: '13px', fontWeight: 600, color: UI_COLORS.text, margin: 0, lineHeight: '32px' },
+      groupTitleOff: { fontSize: '13px', fontWeight: 600, color: UI_COLORS.muted, margin: 0, lineHeight: '32px' },
+      // 0.13.0 M3: 16px stroke icons for the three groups.
+      groupIcon: { display: 'flex', alignItems: 'center', flex: '0 0 auto' },
+      // 0.13.0 M3: the closed line carries a 6px dot before the text.
+      offLine: { display: 'flex', alignItems: 'center', gap: '6px' },
+      offDot: { width: '6px', height: '6px', borderRadius: '50%', background: UI_COLORS.faint, flex: '0 0 auto' },
       details: { display: 'flex', flexDirection: 'column', gap: '10px' },
       subTitle: { fontSize: '12px', fontWeight: 600, color: UI_COLORS.text, marginTop: '2px' },
+      // 0.13.0 M3: 「我的音频」 gets a hairline divider above it.
+      subTitleDivided: {
+        fontSize: '12px',
+        fontWeight: 600,
+        color: UI_COLORS.text,
+        marginTop: '12px',
+        paddingTop: '12px',
+        borderTop: '1px solid ' + UI_COLORS.border,
+      },
       hint: { fontSize: '12px', color: UI_COLORS.muted, lineHeight: '1.5' },
       row: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', minHeight: '32px' },
       rowText: { display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0 },
+      // 0.13.0 M3: the four sound scenario rows share one 72px label column.
+      soundRowText: { display: 'flex', flexDirection: 'column', gap: '2px', width: '72px', flex: '0 0 72px' },
       rowLabel: { fontSize: '13px', color: UI_COLORS.text },
       rowHint: { fontSize: '12px', color: UI_COLORS.muted },
       rowControl: { display: 'flex', alignItems: 'center', gap: '8px', flex: '0 0 auto' },
@@ -1359,19 +1587,113 @@ window.__ModuleLoader__.load({
         cursor: 'pointer',
         whiteSpace: 'nowrap',
       },
+      // 0.13.0 M4: the retry action reads as the primary affordance.
+      buttonPrimary: {
+        fontSize: '12px',
+        fontWeight: 600,
+        color: UI_COLORS.accent,
+        background: 'transparent',
+        border: '1px solid ' + UI_COLORS.border,
+        borderRadius: '8px',
+        padding: '5px 10px',
+        cursor: 'pointer',
+        whiteSpace: 'nowrap',
+      },
       buttonDisabled: { opacity: 0.55, cursor: 'default' },
       slider: { width: '220px', accentColor: UI_COLORS.accent },
       value: { fontSize: '12px', color: UI_COLORS.muted, minWidth: '52px', textAlign: 'right' },
+      // 0.13.0 S2: the value reads accent-coloured while a drag is pending.
+      valueActive: { fontSize: '12px', color: UI_COLORS.accent, minWidth: '52px', textAlign: 'right', fontWeight: 600 },
+      // 0.13.0 S2: tick labels under the slider (3s / 8s默认 / 15s / 30s).
+      tickRow: {
+        display: 'flex',
+        justifyContent: 'space-between',
+        fontSize: '11px',
+        color: UI_COLORS.faint,
+        padding: '0 2px',
+        marginTop: '-4px',
+      },
+      // 0.13.0 S3: segmented control replaces the theme <select>.
+      segControl: {
+        display: 'flex',
+        alignItems: 'center',
+        border: '1px solid ' + UI_COLORS.border,
+        borderRadius: '8px',
+        overflow: 'hidden',
+      },
+      segBtn: {
+        height: '28px',
+        padding: '0 12px',
+        fontSize: '12px',
+        border: 'none',
+        background: 'transparent',
+        color: UI_COLORS.muted,
+        cursor: 'pointer',
+        whiteSpace: 'nowrap',
+      },
+      segBtnActive: {
+        height: '28px',
+        padding: '0 12px',
+        fontSize: '12px',
+        border: 'none',
+        background: UI_COLORS.field,
+        color: UI_COLORS.text,
+        fontWeight: 600,
+        cursor: 'pointer',
+        whiteSpace: 'nowrap',
+        boxShadow: 'inset 0 0 0 1px ' + UI_COLORS.border,
+      },
+      // 0.13.0 S1: notice pill (icon + text) instead of a bare coloured line.
+      noticePill: {
+        display: 'flex',
+        alignItems: 'center',
+        gap: '6px',
+        borderRadius: '8px',
+        padding: '6px 10px',
+        fontSize: '12px',
+        transition: 'opacity 200ms ease',
+      },
+      noticePillOk: {
+        color: UI_COLORS.success,
+        background: 'color-mix(in srgb, var(--dsw-alias-state-success-primary) 10%, transparent)',
+      },
+      noticePillErr: {
+        color: UI_COLORS.error,
+        background: 'color-mix(in srgb, var(--dsw-alias-state-error-primary) 10%, transparent)',
+      },
       mono: {
         fontFamily: 'ui-monospace, SFMono-Regular, Consolas, monospace',
         fontSize: '12px',
         color: UI_COLORS.muted,
         wordBreak: 'break-all',
       },
+      // 0.13.0 S4: diagnostic mono values get a code-block look.
+      codeBlock: {
+        fontFamily: 'ui-monospace, SFMono-Regular, Consolas, monospace',
+        fontSize: '12px',
+        color: UI_COLORS.muted,
+        wordBreak: 'break-all',
+        background: UI_COLORS.field,
+        borderRadius: '8px',
+        padding: '8px 10px',
+      },
+      // 0.13.0 S4: 可写/不可写 status dot (colour set inline per state).
+      statusDot: { width: '6px', height: '6px', borderRadius: '50%', flex: '0 0 auto' },
+      statusLine: { display: 'flex', alignItems: 'center', gap: '6px' },
+      // 0.13.0 M4: loading skeleton (pulse handled by the injected stylesheet).
+      skeletonCard: {
+        border: '1px solid ' + UI_COLORS.border,
+        borderRadius: '10px',
+        background: UI_COLORS.field,
+      },
       error: { fontSize: '12px', color: UI_COLORS.error },
       success: { fontSize: '12px', color: UI_COLORS.success },
+      errorHead: { display: 'flex', alignItems: 'center', gap: '6px' },
       diagToggle: {
         alignSelf: 'flex-start',
+        display: 'flex',
+        alignItems: 'center',
+        gap: '4px',
         background: 'transparent',
         border: 'none',
         padding: 0,
@@ -1379,6 +1701,9 @@ window.__ModuleLoader__.load({
         fontSize: '12px',
         cursor: 'pointer',
       },
+      // 0.13.0 S4: the 12px caret rotates 90° when open (CSS transition).
+      diagCaret: { display: 'flex', alignItems: 'center', transition: 'transform 160ms ease', transform: 'rotate(0deg)' },
+      diagCaretOpen: { display: 'flex', alignItems: 'center', transition: 'transform 160ms ease', transform: 'rotate(90deg)' },
       diagBody: { display: 'flex', flexDirection: 'column', gap: '6px' },
       diagRow: { display: 'flex', flexDirection: 'column', gap: '2px' },
       soundRow: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' },
@@ -1452,6 +1777,90 @@ window.__ModuleLoader__.load({
       };
     }
 
+    // --- 0.13.0 M2: interaction states live in one injected stylesheet -------
+    // Pseudoclasses cannot be expressed with inline styles, so the page owns a
+    // single <style id="nh-settings-style"> in document.head. All rules are
+    // scoped under the plugin root and use only --dsw-alias-* / --dsw-static-*
+    // tokens (the rgba() shadow is explicitly allowed by the review doc; no
+    // #hex literals anywhere).
+    const SETTINGS_STYLE_ID = 'nh-settings-style';
+
+    function buildSettingsStyleCss() {
+      const scope = '[data-plugin="dsh-notice-helper"]';
+      return [
+        scope + ' .nh-btn:hover { background: var(--dsw-alias-bg-layer-2); }',
+        scope + ' .nh-btn:active { background: var(--dsw-alias-interactive-bg-active); }',
+        scope + ' .nh-btn:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 1px; }',
+        scope + ' .nh-btn:disabled { opacity: 0.55; cursor: default; }',
+        scope + ' .nh-select:hover { background: var(--dsw-alias-bg-layer-2); }',
+        scope + ' .nh-select:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 1px; }',
+        scope + ' .nh-switch:hover .nh-track-on { background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 85%, transparent); }',
+        scope + ' .nh-switch:hover .nh-track-off { background: var(--dsw-alias-interactive-bg-active); }',
+        scope + ' .nh-switch:hover .nh-knob { box-shadow: 0 1px 3px rgba(0, 0, 0, 0.3); }',
+        scope + ' .nh-switch:focus-visible { outline: 2px solid var(--dsw-alias-state-business-primary); outline-offset: 1px; }',
+        scope + ' .nh-skeleton { animation: nh-skeleton-pulse 1.2s ease-in-out infinite alternate; }',
+        '@keyframes nh-skeleton-pulse { from { opacity: 0.55; } to { opacity: 1; } }',
+        '@media (prefers-reduced-motion: reduce) { ' + scope + ' .nh-skeleton { animation: none; opacity: 0.7; } }',
+      ].join('\n');
+    }
+
+    function injectSettingsStyle() {
+      try {
+        if (typeof document === 'undefined' || !document || !document.head) return null;
+        const existing = document.getElementById(SETTINGS_STYLE_ID);
+        if (existing) return existing;
+        const el = document.createElement('style');
+        el.id = SETTINGS_STYLE_ID;
+        el.textContent = buildSettingsStyleCss();
+        document.head.appendChild(el);
+        return el;
+      } catch (err) {
+        console.warn('[dsh-notice-helper] settings style inject failed', err);
+        return null;
+      }
+    }
+
+    function removeSettingsStyle() {
+      try {
+        if (typeof document === 'undefined' || !document) return;
+        const el = document.getElementById(SETTINGS_STYLE_ID);
+        if (el && el.parentNode) el.parentNode.removeChild(el);
+      } catch (err) {
+        console.warn('[dsh-notice-helper] settings style remove failed', err);
+      }
+    }
+
+    // --- 0.13.0 M3: 16px stroke icons for the three groups -------------------
+    const GROUP_ICON_DESCRIPTORS = {
+      flash: { paths: ['M3 4h18v12H3z', 'M9 20h6', 'M12 16v4'] },
+      sound: { paths: ['M9 18V5l12-2v13'], circles: [[6, 18, 3], [18, 16, 3]] },
+      card: { paths: ['M12 2 2 7l10 5 10-5z', 'M2 12l10 5 10-5', 'M2 17l10 5 10-5'] },
+    };
+
+    /** Pure descriptor (same shape as noticeIconSvg) — on/off colouring is the caller's job. */
+    function groupIconSvg(kind, on) {
+      const desc = GROUP_ICON_DESCRIPTORS[kind] || GROUP_ICON_DESCRIPTORS.other;
+      return {
+        type: 'svg',
+        kind,
+        on,
+        props: {
+          width: 16,
+          height: 16,
+          viewBox: '0 0 24 24',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: 1.6,
+          strokeLinecap: 'round',
+          strokeLinejoin: 'round',
+          'aria-hidden': 'true',
+          focusable: 'false',
+        },
+        paths: desc.paths.slice(),
+        circles: desc.circles ? desc.circles.map((c) => c.slice()) : [],
+      };
+    }
+
     /** Resolve React once, lazily: the factory itself must not require() anything. */
     let settingsReact = null;
     function loadReact() {
@@ -1490,6 +1899,19 @@ window.__ModuleLoader__.load({
       const { useState, useEffect, useRef, useCallback } = React;
       const h = React.createElement;
 
+      function GroupIcon(props) {
+        const svg = groupIconSvg(props.kind, props.on === true);
+        const children = svg.paths.map((d) => h('path', { d }));
+        for (const circle of svg.circles) {
+          children.push(h('circle', { cx: circle[0], cy: circle[1], r: circle[2] }));
+        }
+        return h(
+          'span',
+          { style: UI.groupIcon, 'aria-hidden': 'true', className: 'nh-group-icon' },
+          h('svg', svg.props, ...children),
+        );
+      }
+
       function Switch(props) {
         return h(
           'button',
@@ -1499,9 +1921,30 @@ window.__ModuleLoader__.load({
             'aria-checked': props.checked ? 'true' : 'false',
             'aria-label': props.label,
             onClick: props.onToggle,
+            className: 'nh-switch',
             style: switchStyle(props.checked),
           },
-          h('span', { style: knobStyle(props.checked) }),
+          h(
+            'span',
+            { className: props.checked ? 'nh-track-on' : 'nh-track-off', style: { display: 'block', width: '100%', height: '100%', borderRadius: '999px' } },
+            h('span', { className: 'nh-knob', style: knobStyle(props.checked) }),
+          ),
+        );
+      }
+
+      // 0.13.0 M1: page header — icon badge + title/subtitle, hairline below.
+      function PageHeader() {
+        const svg = noticeIconSvg({ size: 16 });
+        return h(
+          'div',
+          { style: UI.pageHeader, className: 'nh-page-header' },
+          h('span', { style: UI.headerBadge }, h('svg', svg.props, ...svg.paths.map((d) => h('path', { d })))),
+          h(
+            'div',
+            { style: UI.headerText },
+            h('div', { style: UI.headerTitle }, '通知助手'),
+            h('div', { style: UI.headerSubtitle }, '任务栏闪烁 · 提示音 · 桌面卡片'),
+          ),
         );
       }
 
@@ -1836,8 +2279,11 @@ window.__ModuleLoader__.load({
         useEffect(() => {
           mountedRef.current = true;
           load();
+          // 0.13.0 M2: interaction-state stylesheet lives only while mounted.
+          injectSettingsStyle();
           return () => {
             mountedRef.current = false;
+            removeSettingsStyle();
             if (ttlTimerRef.current !== null) {
               clearTimeout(ttlTimerRef.current);
               ttlTimerRef.current = null;
@@ -1856,9 +2302,43 @@ window.__ModuleLoader__.load({
           return () => clearTimeout(pollTimer);
         }, [bootstrap, refresh]);
 
+        // 0.13.0 S1: notice as a pill (icon + text); success fades out after 2.4s.
+        const noticeTimerRef = useRef(null);
+        useEffect(() => {
+          if (!notice || notice.kind !== 'ok') return undefined;
+          noticeTimerRef.current = setTimeout(() => {
+            noticeTimerRef.current = null;
+            if (!mountedRef.current) return;
+            setNotice(null);
+          }, 2400);
+          return () => {
+            if (noticeTimerRef.current !== null) {
+              clearTimeout(noticeTimerRef.current);
+              noticeTimerRef.current = null;
+            }
+          };
+        }, [notice]);
+
+        function noticeIconPaths(kind) {
+          return kind === 'ok'
+            ? ['M22 11.08V12a10 10 0 1 1-5.93-9.14', 'M22 4 12 14.01l-3.59-3.59']
+            : ['M12 3 2 21h20L12 3z', 'M12 9v4', 'M12 17h.01'];
+        }
+
         function textNotice() {
           if (!notice || !notice.text) return null;
-          return h('div', { style: notice.kind === 'ok' ? UI.success : UI.error, role: 'status' }, notice.text);
+          const ok = notice.kind === 'ok';
+          const paths = noticeIconPaths(ok ? 'ok' : 'err');
+          return h('div', {
+            style: Object.assign({}, UI.noticePill, ok ? UI.noticePillOk : UI.noticePillErr),
+            role: 'status',
+            'data-kind': ok ? 'ok' : 'err',
+          },
+            h('svg', {
+              width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
+              strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true', focusable: 'false',
+            }, ...paths.map((d) => h('path', { d }))),
+            h('span', null, notice.text));
         }
 
         function row(key, label, hint, control) {
@@ -1869,10 +2349,12 @@ window.__ModuleLoader__.load({
             h('div', { style: UI.rowControl }, control));
         }
 
-        /** 组标题行：组名 + 自绘总开关（没有 Switch 原语，继续自绘）。 */
+        /** 组标题行：0.13.0 M3 组图标 + 组名（开/关着色）+ 自绘总开关。 */
         function groupHead(group) {
           return h('div', { style: UI.groupHead },
-            h('h3', { style: UI.groupTitle }, group.label),
+            h('div', { style: UI.groupTitleWrap },
+              h(GroupIcon, { kind: group.key, on: group.on === true }),
+              h('h3', { style: group.on === true ? UI.groupTitle : UI.groupTitleOff }, group.label)),
             h(Switch, {
               checked: group.on,
               label: group.label + '开关',
@@ -1880,9 +2362,11 @@ window.__ModuleLoader__.load({
             }));
         }
 
-        /** 总开关关掉时代替整块细节的灰字。 */
+        /** 总开关关掉时代替整块细节的一行：6px 灰点 + 灰字。 */
         function groupClosed(group) {
-          return h('div', { key: group.key + '-off', style: UI.hint }, group.offText);
+          return h('div', { key: group.key + '-off', style: UI.offLine },
+            h('span', { style: UI.offDot, 'aria-hidden': 'true' }),
+            h('span', { style: UI.hint }, group.offText));
         }
 
         function soundSelect(scenario) {
@@ -1917,18 +2401,19 @@ window.__ModuleLoader__.load({
             h('div', { style: UI.hint }, group.hint));
         }
 
-        /** 提示音：分场景三行 + 「我的音频」列表与上传入口（逻辑照搬 0.5.1）。 */
+        /** 提示音：0.13.0 M3 固定 72px 标签列 + 右侧控件列对齐。 */
         function soundDetails(group) {
           const scenarioRows = SCENARIOS.map((scenario) => {
             const busy = previewing === scenario.id;
-            return row(
-              scenario.id,
-              scenario.label,
-              scenario.hint,
+            return h('div', { key: scenario.id, style: UI.row },
+              h('div', { style: UI.soundRowText },
+                h('div', { style: UI.rowLabel }, scenario.label),
+                h('div', { style: UI.rowHint }, scenario.hint)),
               h('div', { style: UI.rowControl },
                 soundSelect(scenario),
                 h('button', {
                   type: 'button',
+                  className: 'nh-btn',
                   onClick: () => preview(scenario.id),
                   disabled: busy,
                   style: busy ? Object.assign({}, UI.button, UI.buttonDisabled) : UI.button,
@@ -1953,7 +2438,7 @@ window.__ModuleLoader__.load({
           return h('div', { key: group.key + '-details', style: UI.details },
             h('div', { style: UI.hint }, group.hint),
             ...scenarioRows,
-            h('div', { style: UI.subTitle }, '我的音频'),
+            h('div', { style: UI.subTitleDivided }, '我的音频'),
             h('div', { style: UI.hint }, '只收 WAV，单个文件不超过 2 MB；上传后不会自动选中。'),
             h('div', { style: UI.soundRow },
               h('input', {
@@ -1974,24 +2459,35 @@ window.__ModuleLoader__.load({
             ...items);
         }
 
-        /** 卡片主题三选一：白色 / 黑色 / 跟随主题（默认）。 */
+        /** 0.13.0 S3: 卡片主题三选一改为分段控件（28px 三格并排）。 */
         function cardThemeSelect() {
-          return h('select', {
-            value: cardThemeValue(config),
-            'aria-label': '卡片主题',
-            onChange: (event) => changeCardTheme(event.target.value),
-            style: UI.select,
-          }, CARD_THEME_OPTIONS.map((option) => h('option', {
-            key: option.value,
-            value: option.value,
-            title: option.hint,
-          }, option.label)));
+          const current = cardThemeValue(config);
+          return h('div', { role: 'group', 'aria-label': '卡片主题', style: UI.segControl },
+            CARD_THEME_OPTIONS.map((option) => {
+              const active = option.value === current;
+              return h('button', {
+                key: option.value,
+                type: 'button',
+                'aria-pressed': active ? 'true' : 'false',
+                title: option.hint,
+                onClick: () => changeCardTheme(option.value),
+                style: active ? UI.segBtnActive : UI.segBtn,
+              }, option.label);
+            }));
+        }
+
+        /** 0.13.0 S2: 滑杆下的刻度（3s / 8s默认 / 15s / 30s）。 */
+        function ttlTicks() {
+          const ticks = ['3s', '8s（默认）', '15s', '30s'];
+          return h('div', { style: UI.tickRow, 'aria-hidden': 'true' },
+            ticks.map((label, index) => h('span', { key: 'tick-' + index }, label)));
         }
 
         /** 桌面卡片：停留时长滑杆 + 主题三选一 + 两个开关。 */
         function cardDetails(group) {
           const ttl = config.card.ttlMs;
           const seconds = trimDecimal(ttl / 1000) + ' 秒';
+          const dragging = ttlTimerRef.current !== null;
           return h('div', { key: group.key + '-details', style: UI.details },
             h('div', { style: UI.hint }, group.hint),
             h('div', { style: UI.row },
@@ -1999,22 +2495,24 @@ window.__ModuleLoader__.load({
                 h('div', { style: UI.rowLabel }, '卡片主题'),
                 h('div', { style: UI.rowHint }, '白色 / 黑色固定外观；跟随主题跟 DSH 当前主题一致（默认）')),
               h('div', { style: UI.rowControl }, cardThemeSelect())),
-            h('div', { style: UI.row },
-              h('div', { style: UI.rowText },
-                h('div', { style: UI.rowLabel }, '自动收起时间'),
-                h('div', { style: UI.rowHint }, '3000–30000 毫秒，拖动后自动保存')),
-              h('div', { style: UI.rowControl },
-                h('input', {
-                  type: 'range',
-                  min: TTL_MIN,
-                  max: TTL_MAX,
-                  step: TTL_STEP,
-                  value: ttl,
-                  'aria-label': '卡片停留时长（毫秒）',
-                  onChange: (event) => changeTtl(event.target.value),
-                  style: UI.slider,
-                }),
-                h('span', { style: UI.value }, seconds))),
+            h('div', { style: UI.details },
+              h('div', { style: UI.row },
+                h('div', { style: UI.rowText },
+                  h('div', { style: UI.rowLabel }, '自动收起时间'),
+                  h('div', { style: UI.rowHint }, '3000–30000 毫秒，拖动后自动保存')),
+                h('div', { style: UI.rowControl },
+                  h('input', {
+                    type: 'range',
+                    min: TTL_MIN,
+                    max: TTL_MAX,
+                    step: TTL_STEP,
+                    value: ttl,
+                    'aria-label': '卡片停留时长（毫秒）',
+                    onChange: (event) => changeTtl(event.target.value),
+                    style: UI.slider,
+                  }),
+                  h('span', { style: dragging ? UI.valueActive : UI.value }, seconds))),
+              ttlTicks()),
             h('div', { style: UI.row },
               h('div', { style: UI.rowText },
                 h('div', { style: UI.rowLabel }, 'DSH 在前台就不弹卡片'),
@@ -2083,12 +2581,12 @@ window.__ModuleLoader__.load({
           if (info.configPath) {
             rows.push(h('div', { key: 'path', style: UI.diagRow },
               h('div', { style: UI.rowHint }, '配置文件'),
-              h('div', { style: UI.mono }, info.configPath)));
+              h('div', { style: UI.codeBlock }, info.configPath)));
           }
           if (info.configDir) {
             rows.push(h('div', { key: 'dir', style: UI.diagRow },
               h('div', { style: UI.rowHint }, '配置目录'),
-              h('div', { style: UI.mono }, info.configDir)));
+              h('div', { style: UI.codeBlock }, info.configDir)));
           }
           if (info.configError) {
             rows.push(h('div', { key: 'config-error', style: UI.error }, '配置错误：' + info.configError));
@@ -2097,38 +2595,60 @@ window.__ModuleLoader__.load({
           probe.forEach((entry, index) => {
             const ok = isPlainObject(entry) && entry.ok === true;
             rows.push(h('div', { key: 'probe-' + index, style: UI.diagRow },
-              h('div', { style: ok ? UI.success : UI.error }, ok ? '可写' : '不可写'),
-              h('div', { style: UI.mono }, isPlainObject(entry) && typeof entry.path === 'string' ? entry.path : '（未知路径）'),
+              h('div', { style: UI.statusLine },
+                h('span', { style: Object.assign({}, UI.statusDot, { background: ok ? UI_COLORS.success : UI_COLORS.error }), 'aria-hidden': 'true' }),
+                h('div', { style: ok ? UI.success : UI.error }, ok ? '可写' : '不可写')),
+              h('div', { style: UI.codeBlock }, isPlainObject(entry) && typeof entry.path === 'string' ? entry.path : '（未知路径）'),
               !ok && isPlainObject(entry) && typeof entry.error === 'string' && entry.error
                 ? h('div', { style: UI.error }, entry.error)
                 : null));
           });
           if (probe.length === 0) rows.push(h('div', { key: 'probe-none', style: UI.hint }, '宿主没有上报存储探测结果'));
 
+          const caret = h('svg', {
+            width: 12, height: 12, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
+            strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true', focusable: 'false',
+          }, h('path', { d: 'M6 9l6 6 6-6' }));
           return h('section', { style: UI.card },
             h('button', {
               type: 'button',
+              className: 'nh-btn',
               style: UI.diagToggle,
               'aria-expanded': diagOpen ? 'true' : 'false',
               onClick: () => setDiagOpen(!diagOpen),
-            }, (diagOpen ? '▾ ' : '▸ ') + '诊断信息'),
+            },
+              h('span', { style: diagOpen ? UI.diagCaretOpen : UI.diagCaret }, caret),
+              '诊断信息'),
             diagOpen ? h('div', { style: UI.diagBody }, rows) : null);
         }
 
         if (status === 'loading') {
           return h('div', { style: UI.root, 'data-plugin': 'dsh-notice-helper' },
-            h('section', { style: UI.card }, h('div', { style: UI.hint }, '加载中…')));
+            h(PageHeader, null),
+            h('section', { style: UI.skeletonCard, 'data-testid': 'nh-skeleton-1' },
+              h('div', { className: 'nh-skeleton', style: { height: '64px' }, 'aria-hidden': 'true' })),
+            h('section', { style: UI.skeletonCard, 'data-testid': 'nh-skeleton-2' },
+              h('div', { className: 'nh-skeleton', style: { height: '96px' }, 'aria-hidden': 'true' })),
+            h('section', { style: UI.skeletonCard, 'data-testid': 'nh-skeleton-3' },
+              h('div', { className: 'nh-skeleton', style: { height: '96px' }, 'aria-hidden': 'true' })));
         }
 
         if (status === 'error' || !config) {
+          const paths = ['M12 3 2 21h20L12 3z', 'M12 9v4', 'M12 17h.01'];
           return h('div', { style: UI.root, 'data-plugin': 'dsh-notice-helper' },
+            h(PageHeader, null),
             h('section', { style: UI.card },
-              h('h3', { style: UI.cardTitle }, '通知助手'),
+              h('div', { style: UI.errorHead },
+                h('svg', {
+                  width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', stroke: UI_COLORS.error,
+                  strokeWidth: 1.6, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': 'true', focusable: 'false',
+                }, ...paths.map((d) => h('path', { d })))),
               h('div', { style: UI.error }, error || '读取配置失败'),
-              h('div', null, h('button', { type: 'button', style: UI.button, onClick: load }, '重试'))));
+              h('div', null, h('button', { type: 'button', className: 'nh-btn', style: UI.buttonPrimary, onClick: load }, '重试'))));
         }
 
         return h('div', { style: UI.root, 'data-plugin': 'dsh-notice-helper' },
+          h(PageHeader, null),
           textNotice(),
           ...sectionGroups(),
           sectionDiagnostics());
@@ -2244,12 +2764,28 @@ window.__ModuleLoader__.load({
       // 0.11.0 D2: page-side screen facts for the host's fallback anchor.
       viewInfo,
       THEME_ATTR,
+      // 0.13.0: card answer bridge pure helpers + constants.
+      answerableItem,
+      matchAnswer,
+      isAnswerPayload,
+      planReviewAnswerFor,
+      deliverAnswer,
+      CARD_LAST_ANSWER_KINDS,
+      CARD_ANSWER_CHOICES,
+      ANSWER_POLL_MS,
       // 0.8.2: pure SVG descriptor + component factory for the nav icon, so
       // settings-sim can prove the size/currentColor contract without a DOM.
       noticeIconSvg,
       makeNoticeIcon,
       NOTICE_ICON_BODY,
       NOTICE_ICON_WAVES,
+      // 0.13.0: injected interaction-state stylesheet + group icon descriptors.
+      SETTINGS_STYLE_ID,
+      buildSettingsStyleCss,
+      injectSettingsStyle,
+      removeSettingsStyle,
+      GROUP_ICON_DESCRIPTORS,
+      groupIconSvg,
     };
     return module.exports;
   },

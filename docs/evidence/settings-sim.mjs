@@ -406,12 +406,15 @@ check(
   'label + hint present',
 );
 check(
-  'render: card group exposes a three-way theme select bound to card.theme (0.8.3)',
+  // 0.13.0 S3: the theme control is now a segmented control (three buttons).
+  'render: card group exposes a three-way theme segmented control bound to card.theme (0.13.0)',
   /function cardThemeSelect\(\)/.test(code)
-    && /value:\s*cardThemeValue\(config\)/.test(code)
-    && /onChange:\s*\(event\)\s*=>\s*changeCardTheme\(event\.target\.value\)/.test(code)
+    && /cardThemeValue\(config\)/.test(code)
+    && /role:\s*'group'/.test(code)
+    && /'aria-pressed':\s*active \? 'true' : 'false'/.test(code)
+    && /onClick:\s*\(\) => changeCardTheme\(option\.value\)/.test(code)
     && /CARD_THEME_OPTIONS\.map\(\(option\)/.test(code),
-  'theme select wired',
+  'theme segmented control wired',
 );
 check(
   'render: the theme row is labelled and the three options are present',
@@ -857,6 +860,131 @@ check('knob stays static-neutral-00 in both states',
   JSON.stringify({ on: swapped.knobOn?.background, off: swapped.knobOff?.background }));
 check('knob keeps its boxShadow', typeof swapped.knobOn?.boxShadow === 'string'
   && swapped.knobOn.boxShadow.includes('rgba(0,0,0,0.25)'), String(swapped.knobOn?.boxShadow));
+
+// --- 8a-bis. 0.13.0 settings UI polish (M1-M4 + S1-S4) ----------------------
+{
+  // M2: the injected interaction-state stylesheet.
+  const styleId = test.SETTINGS_STYLE_ID;
+  check('0.13.0 M2: SETTINGS_STYLE_ID is nh-settings-style', styleId === 'nh-settings-style', String(styleId));
+  const css = typeof test.buildSettingsStyleCss === 'function' ? test.buildSettingsStyleCss() : '';
+  check('0.13.0 M2: style css is scoped under [data-plugin="dsh-notice-helper"]',
+    css.includes('[data-plugin="dsh-notice-helper"]'), css.slice(0, 60));
+  check('0.13.0 M2: style css has button hover/active/focus-visible rules',
+    css.includes('.nh-btn:hover') && css.includes('.nh-btn:active') && css.includes('.nh-btn:focus-visible'),
+    'btn rules');
+  check('0.13.0 M2: style css has select hover/focus rules',
+    css.includes('.nh-select:hover') && css.includes('.nh-select:focus-visible'), 'select rules');
+  check('0.13.0 M2: style css has switch hover rules for both track states',
+    css.includes('.nh-switch:hover .nh-track-on') && css.includes('.nh-switch:hover .nh-track-off')
+      && css.includes('.nh-knob'),
+    'switch rules');
+  check('0.13.0 M2: focus-visible outline is state-business-primary',
+    (css.match(/focus-visible \{ outline: 2px solid var\(--dsw-alias-state-business-primary\); outline-offset: 1px; \}/g) || []).length >= 3,
+    'outline rules');
+  check('0.13.0 M2: row hover never fakes affordance (no .nh-row hover rule)',
+    !css.includes('.nh-row:hover'), 'no row hover');
+  // Colour guard extends to the injected stylesheet: no #hex, tokens only
+  // (rgba shadows + color-mix over tokens are the allowed exceptions).
+  const cssHex = css.match(/#[0-9a-f]{3,8}\b/gi) || [];
+  check('0.13.0 M2: injected style has no #hex colour literal', cssHex.length === 0,
+    JSON.stringify(cssHex));
+  check('0.13.0 M2: injected style uses only --dsw-* tokens',
+    (css.match(/var\((--[a-z0-9-]+)/g) || []).length > 0
+      && (css.match(/var\((--[a-z0-9-]+)/g) || []).every((m) => m.includes('--dsw-')),
+    'tokens only');
+  check('0.13.0 M2: reduced-motion keeps the skeleton static (no animation, 0.7 opacity)',
+    /prefers-reduced-motion: reduce/.test(css) && css.includes('animation: none') && css.includes('opacity: 0.7'),
+    'reduced-motion block');
+  const injector = typeof test.injectSettingsStyle === 'function' ? test.injectSettingsStyle : null;
+  check('0.13.0 M2: injectSettingsStyle/removeSettingsStyle are functions',
+    injector !== null && typeof test.removeSettingsStyle === 'function',
+    `${typeof test.injectSettingsStyle}/${typeof test.removeSettingsStyle}`);
+  // M1: page header block.
+  check('0.13.0 M1: UI.pageHeader has hairline bottom border + padding',
+    ui.pageHeader?.borderBottom === `1px solid ${colours.border}` && ui.pageHeader?.paddingBottom === '12px',
+    JSON.stringify(ui.pageHeader));
+  check('0.13.0 M1: header badge mixes 14% business-primary over transparent',
+    ui.headerBadge?.background === 'color-mix(in srgb, var(--dsw-alias-state-business-primary) 14%, transparent)',
+    String(ui.headerBadge?.background));
+  check('0.13.0 M1: header title 15px/600, subtitle 12px label-secondary',
+    ui.headerTitle?.fontSize === '15px' && ui.headerTitle?.fontWeight === 600
+      && ui.headerSubtitle?.fontSize === '12px' && ui.headerSubtitle?.color === colours.muted,
+    JSON.stringify({ t: ui.headerTitle, s: ui.headerSubtitle }));
+  check('0.13.0 M1: page header text present in source',
+    code.includes("'通知助手'") && code.includes("'任务栏闪烁 · 提示音 · 桌面卡片'"), 'strings');
+  // M3: density + group icons.
+  check('0.13.0 M3: UI.root gap widened 12 -> 16px', ui.root?.gap === '16px', String(ui.root?.gap));
+  check('0.13.0 M3: card padding 14 -> 16px 16px 14px', ui.card?.padding === '16px 16px 14px',
+    String(ui.card?.padding));
+  check('0.13.0 M3: group title keeps 32px line height, off state uses label-secondary',
+    ui.groupTitle?.lineHeight === '32px' && ui.groupTitleOff?.color === colours.muted,
+    JSON.stringify({ on: ui.groupTitle?.color, off: ui.groupTitleOff?.color }));
+  const gi = test.GROUP_ICON_DESCRIPTORS || {};
+  check('0.13.0 M3: GROUP_ICON_DESCRIPTORS has flash/sound/card', !!(gi.flash && gi.sound && gi.card),
+    JSON.stringify(Object.keys(gi)));
+  check('0.13.0 M3: group icons are stroke-only descriptors',
+    [gi.flash, gi.sound, gi.card].every((d) => Array.isArray(d?.paths) && d.paths.length > 0
+      && (d.circles === undefined || Array.isArray(d.circles))),
+    JSON.stringify(gi));
+  check('0.13.0 M3: groupIconSvg carries no hard-coded colour',
+    typeof test.groupIconSvg === 'function'
+      && (() => {
+        const spec = test.groupIconSvg('flash', true);
+        return spec?.props?.stroke === 'currentColor' && spec?.props?.fill === 'none';
+      })(),
+    'currentColor only');
+  check('0.13.0 M3: closed group line has the 6px dot',
+    ui.offDot?.width === '6px' && ui.offDot?.height === '6px', JSON.stringify(ui.offDot));
+  check('0.13.0 M3: sound rows use the fixed 72px label column',
+    ui.soundRowText?.width === '72px' && ui.soundRowText?.flex === '0 0 72px',
+    JSON.stringify(ui.soundRowText));
+  check('0.13.0 M3: 我的音频 subsection has the divider', code.includes('UI.subTitleDivided'),
+    'subTitleDivided used');
+  // M4: loading skeleton + error view.
+  check('0.13.0 M4: skeleton cards use bg-layer-2 field token',
+    ui.skeletonCard?.background === colours.field, String(ui.skeletonCard?.background));
+  check('0.13.0 M4: three skeleton cards at heights 64/96/96',
+    /64px/.test(code) && (code.match(/'96px'/g) || []).length >= 2, 'heights');
+  check('0.13.0 M4: error view has warning triangle + retry button',
+    /M12 3 2 21h20L12 3z/.test(code) && /'重试'/.test(code) && /UI\.buttonPrimary/.test(code),
+    'error head');
+  check('0.13.0 M4: retry is the primary affordance (buttonPrimary uses accent text)',
+    ui.buttonPrimary?.color === colours.accent && ui.buttonPrimary?.fontWeight === 600,
+    JSON.stringify(ui.buttonPrimary));
+  // S1: notice pill.
+  check('0.13.0 S1: notice pill mixes 10% success/error over transparent',
+    ui.noticePillOk?.background === 'color-mix(in srgb, var(--dsw-alias-state-success-primary) 10%, transparent)'
+      && ui.noticePillErr?.background === 'color-mix(in srgb, var(--dsw-alias-state-error-primary) 10%, transparent)',
+    JSON.stringify({ ok: ui.noticePillOk?.background, err: ui.noticePillErr?.background }));
+  check('0.13.0 S1: success notice auto-fades after 2.4s',
+    /2400/.test(code) && /noticeTimerRef/.test(code), 'timer');
+  // S2: TTL ticks + active value.
+  check('0.13.0 S2: tick row labels 3s/8s（默认）/15s/30s',
+    code.includes("'3s'") && code.includes("'8s（默认）'") && code.includes("'15s'") && code.includes("'30s'"),
+    'tick labels');
+  check('0.13.0 S2: dragging value uses accent colour',
+    ui.valueActive?.color === colours.accent && ui.valueActive?.fontWeight === 600,
+    JSON.stringify(ui.valueActive));
+  // S3: segmented control.
+  check('0.13.0 S3: seg control 28px cells, active cell bg-layer-2 + inset ring',
+    ui.segBtn?.height === '28px' && ui.segBtnActive?.height === '28px'
+      && ui.segBtnActive?.background === colours.field
+      && String(ui.segBtnActive?.boxShadow || '').includes('inset'),
+    JSON.stringify(ui.segBtnActive));
+  check('0.13.0 S3: unselected cells use label-secondary', ui.segBtn?.color === colours.muted,
+    String(ui.segBtn?.color));
+  // S4: diagnostics.
+  check('0.13.0 S4: diag caret rotates via transition, no text arrows left',
+    ui.diagCaret?.transition === 'transform 160ms ease' && ui.diagCaretOpen?.transform === 'rotate(90deg)'
+      && !/▸|▾/.test(code),
+    JSON.stringify({ c: ui.diagCaret?.transition, o: ui.diagCaretOpen?.transform }));
+  check('0.13.0 S4: config paths render as code blocks',
+    ui.codeBlock?.background === colours.field && ui.codeBlock?.padding === '8px 10px',
+    JSON.stringify(ui.codeBlock));
+  check('0.13.0 S4: probe verdict uses 6px status dot',
+    ui.statusDot?.width === '6px' && /statusDot/.test(code) && /'可写'/.test(code) && /'不可写'/.test(code),
+    'status dot');
+}
 
 // --- 8b. 0.10.0 independent success sound row ------------------------------
 {

@@ -1,5 +1,30 @@
 # 状态
 
+## 当前（2026-12-02，v0.13.0）——设置页 UI 打磨（M1-M4+S1-S4）+ 桌面卡片互动应答（approval/plan-review 卡内按钮）
+
+> **一句话**：按两份定稿设计文档实施——设置页 `docs/UI-REVIEW-settings.md` 的全部「必须改 M1-M4」+「建议改 S1-S4」（页头、注入式交互态样式、扫描锚点与密度、加载/错误态、通知胶囊、TTL 刻度、主题分段器、诊断面板）；卡片 `docs/UI-DESIGN-interactive-card.md` 的全部「必须改」+「建议改」（宽 420/高 152|132、按钮白名单注入、700ms 防误触、卡内三态应答 sending→success/failure、`answered choice=` stdout 事件、/status.card.lastAnswer、hover 400ms 展开、+2 叠加徽标、approval 命令摘要 mono 行）；「可选 O1-O3 / 可选档」未做。离线八套 **1123/1123**（presenter 132 + router 255 + router-real-node 43 + client-loader 50 + client 72 + card 257 + config 92 + settings 222），逐套 exit=0；真机验收待主人。
+
+| 项 | 状态 |
+|---|---|
+| 设置页 M1 页头 | ✅ `lib/client.js` UI.root 头部：28px 圆角方（`color-mix(in srgb, var(--dsw-alias-state-business-primary) 14%, transparent)`）+ 16px 喇叭 SVG（stroke currentColor）+「通知助手」15px/600 + 副标题「任务栏闪烁 · 提示音 · 桌面卡片」12px label-secondary；底边 1px border-l2 |
+| 设置页 M2 交互态 | ✅ 注入 `<style id="nh-settings-style">`（disposer 移除）：.nh-btn/.nh-select hover/focus-visible、Switch hover（on 态 color-mix 85% / off 态 interactive-bg-active + knob shadow）、`.nh-row:hover` 不加背景（不画假 affordance）；色值 guard 扩到注入样式（禁 #hex 字面量） |
+| 设置页 M3 扫描锚点/密度 | ✅ 三组标题 16px 线性图标（on=state-business-primary/off=label-tertiary）；关闭组标题降级 label-secondary + 6px 圆点；UI.root gap 12→16、卡 padding `16px 16px 14px`；声音组 label 列 72px、我的音频 border-top 分隔 |
+| 设置页 M4 加载/错误 | ✅ 骨架三卡（64/96/96，pulse 1.2s alternate；prefers-reduced-motion → 静态 70% 无动画，settings-sim 断言钉住）；错误行 16px 警告三角 SVG + 「重试」主色按钮 |
+| 设置页 S1-S4 | ✅ S1 通知胶囊（成功 2.4s 自动淡出）；S2 TTL 滑条下方刻度 3s/8s(默认)/15s/30s；S3 主题三段选择器（28px，选中 bg-layer-2+border）；S4 诊断 ▸/▾ 换 12px SVG（rotate 160ms）+ 路径 mono 代码块 + 可写状态圆点 |
+| 卡片尺寸 | ✅ `constants.cjs`：`CARD_WIDTH:420, CARD_HEIGHT_ANSWER:152, CARD_HEIGHT_NOTIFY:132, NARROW_WORKAREA_WIDTH:440, FALLBACK_WIDTH:380`；`main.cjs` `heightFor(kind)`（approval/plan-review→152 其余 132）+ showWarm setSize + ≤440 宽工作区降级 380×120（冷+暖两路） |
+| 互动白名单（§9.3） | ✅ `lib/card.js` `buildInteractiveField(kind,sessionId)`：approval→`{actions:['allow','reject']}`、plan-review→`{actions:['approve','decline']}`、其余 undefined；`buildOutbound` 仅对白名单 kind 且形状合法时透传（含 120 字符 sessionId），card 端不做二次推断 |
+| 防误触三层 | ✅ ①`closest('#actions')` 热区隔离（renderer 点击守卫 + actionsEl stopPropagation）；②按钮距底 ≥12px/侧 ≥14px、拒绝在右外缘；③700ms 延迟（opacity .5 + disabled），TTL 正常走 |
+| 应答三态（§4） | ✅ renderer `state.answerState` 单一来源（§9.2）：sending（按钮区 opacity .6 + 12px CSS spinner + TTL 停）→ ack 800ms 超时/失败 → failure-feedback（按钮重新可用 + 「应答失败，请回 DSH 处理」顶线）；成功 → 「✓ 已允许」绿胶囊 /「已拒绝」灰胶囊 + TTL 变绿/灰 1.2s 收尾；preload 新增 `answer(choice)` + `onAnswerAck`（`card:answer`/`card:answer-ack` IPC） |
+| `answered choice=` 事件（§9.4） | ✅ main.cjs `ipcMain.on('card:answer')` 白名单校验（allowed-once/rejected/approve/decline）→ stdout `answered choice=<v>` + ack 回执 + 1.4s 兜底自关；`lib/card.js` `parseAnsweredLine` 冷/暖双路 → `lastAnswer {choice,at,latencyMs,ok}`（latency=now-shownAt）→ 成功 1.4s 后 host 主动关卡（暖=pipe close，冷=kill） |
+| /status.card.lastAnswer（§9.5） | ✅ `card.status()` 增加 `lastAnswer`（初始 null）→ GET /status 的 card 节点即 /status.card（0.12 起无独立 /status.card 路由，勘误见交付报告）；client.js 应答执行器按 1s 轮询 lastAnswer 匹配 pending（approval→`answer('allowed-once'\|'rejected')`、plan-review→`answer({answers:[{id,selected:[label]}]})` verbatim），去重按 at，全程 try/catch 不抛 |
+| hover 展开（§5） | ✅ 400ms 停留（renderer 计时）→ `api.expand()` → main.cjs setSize(+64px, 160ms) body line-clamp 2→6；离开立即 collapse(120ms)；宽度不变 |
+| 叠加徽标（§6） | ✅ index.js 会话计数 `stackCount`（同卡不同 session 递增）→ buildOutbound ≥2 才带 → renderer `+N` 徽标（11px text-secondary）+ 双层小图标；点击仍回 DSH |
+| 命令摘要（§2） | ✅ approval 且 body 含换行 → 首行进 `#cmdSummary`（mono 12px line-clamp 1）其余留 #body；数据复用 body 字段、全程 textContent |
+| 回归 | ✅ 八套 **1123/1123**（基线 1009 → +114 新断言：card +68、settings +37、router +9），逐套 exit=0；`node --check` 全部改动 js/cjs exit=0、无 BOM |
+| 版本 | ✅ `package.json` 0.13.0、`FALLBACK_VERSION='0.13.0'`；README 无字面版本号无需改；单 commit 全量提交，不 push |
+| 边界遵守 | ✅ 只动 `packages/dsh-notice-helper` 内文件 + `docs/STATUS.md`；`docs/install.ps1`、`.agents/`、两份设计文档零改动（`git diff --stat` 可验）；无新依赖（dependencies 键不存在）；focusable:false 不变；CSP img-src 'none' 不变 |
+| 真机验收 | ⏳ 主人：①approval 卡点「允许一次/拒绝」→ DSH 内应答生效、卡片显示成功态 1.4s 后消失；②plan-review 同意/修改；③question 卡无按钮只有引导语；④hover 停 400ms 展开、离开收回；⑤连续两个不同会话事件出 +2 徽标；⑥设置页新样式/骨架屏/错误态 |
+
 ## 当前（2026-12-02，v0.12.0 第二件事）——桌面卡片 Electron 自举（no-electron 自动下载，与 dsh-pet 共享）
 
 > **一句话**：朋友机器桌面卡片永不弹的根因（三个 electron.exe 候选全空 → `{spawned:false,reason:'no-electron'}`）已修：新 `lib/bootstrap.js`（~620 行，零运行时依赖）在缺 exe 时自动从 npmmirror 下载 electron v43.3.0（与 dsh-pet 同源同版本）、SHA256 对 `SHASUMS256.txt` 校验后原子落到 `~/.dsh/electron/electron.exe`（与 dsh-pet 共享同一路径），成功后下次 card.show() 正常弹卡；失败只进 `/status.card.bootstrap` 诊断，绝不影响闪窗/提示音主链路。设置页「桌面卡片」组新增自动下载开关（默认开）+ 状态行 + 「立即下载」按钮。离线十二套 **1222/1222**（存量十套 1117 不变 + 新增 bootstrap-sim 60 + bootstrap-wiring-sim 45），逐套 exit=0；真网络端到端实测通过（见下）。

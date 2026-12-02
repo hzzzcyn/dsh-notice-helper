@@ -4,6 +4,23 @@
 // observable offline. Behaviour comes from globalThis.__cardStub, calls land in
 // globalThis.__cardCalls, and visible/pid live in globalThis.__cardStubState so
 // a controller rebuilt by refreshCard() keeps the same fake screen state.
+
+// 0.13.0: index.js imports the pure whitelist builder alongside createCard.
+// The stub mirrors the real lib/card.js table (approval/plan-review only).
+const KIND_ACTION_WHITELIST = {
+  approval: ['allow', 'reject'],
+  'plan-review': ['approve', 'decline'],
+};
+
+export function buildInteractiveField(kind, sessionId) {
+  const actions = KIND_ACTION_WHITELIST[kind];
+  if (!Array.isArray(actions) || actions.length === 0) return undefined;
+  return {
+    actions: [...actions],
+    ...(typeof sessionId === 'string' && sessionId ? { sessionId } : {}),
+  };
+}
+
 export function createCard(opts = {}) {
   const cfg = () => globalThis.__cardStub ?? {};
   const calls = (globalThis.__cardCalls = globalThis.__cardCalls ?? {

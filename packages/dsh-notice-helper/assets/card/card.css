@@ -1,8 +1,9 @@
 /*
- * DSH notice card. The window is 380x120, frameless and transparent, so every
- * border, shadow and radius here is drawn by CSS on the card itself - there is
- * no OS chrome to lean on. Colours are all variables so a theme can be wired in
- * later; light mode simply overrides the root block.
+ * DSH notice card. The window is 420 wide (0.13.0; 380 on narrow work areas),
+ * frameless and transparent, so every border, shadow and radius here is drawn
+ * by CSS on the card itself - there is no OS chrome to lean on. Colours are all
+ * variables so a theme can be wired in later; light mode simply overrides the
+ * root block.
  */
 
 :root {
@@ -266,14 +267,226 @@ body {
   color: var(--text-muted);
 }
 
+/* 0.13.0 §3: the badge pill replaces the plain #label text. The pill takes the
+   kind accent (var(--accent)) with a same-hue 14% wash via color-mix. */
 #label {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-weight: 600;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
 }
 
 #hint {
   flex: 0 0 auto;
+}
+
+/* --- 0.13.0 stacking indicator (design §6) ----------------------------- */
+
+#stackWrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+#stackIcon {
+  flex: 0 0 auto;
+  width: 6px;
+  height: 6px;
+  fill: var(--text-muted);
+}
+
+#stackBadge {
+  flex: 0 0 auto;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--surface-hover);
+}
+
+/* --- 0.13.0 approval command summary (design §2) ----------------------- */
+
+#cmdSummary {
+  margin: 0;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 1;
+  font-family: "Cascadia Mono", Consolas, "Courier New", monospace;
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--text-secondary);
+  word-break: break-all;
+}
+
+/* --- 0.13.0 answer feedback line (design §4 failure) ------------------- */
+
+#answerStatus {
+  margin: 0;
+  font-size: 11px;
+  line-height: 15px;
+  color: var(--text-secondary);
+}
+
+/* --- 0.13.0 answer button row (design §2) ------------------------------ */
+
+#actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  min-height: 34px;
+}
+
+#actions[hidden] {
+  display: none;
+}
+
+#actions button {
+  height: 30px;
+  padding: 0 14px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: filter 140ms ease, background-color 140ms ease, opacity 140ms ease;
+}
+
+#actions button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* Primary verb: accent fill + fixed dark text (design: #111827 on amber or
+   purple reads in both themes; a fixed value, not a theme variable). */
+#approve {
+  background: var(--accent);
+  color: #111827;
+}
+
+#approve:hover {
+  filter: brightness(1.06);
+}
+
+/* Secondary verb: outlined, sits on the OUTER (right) end so an edge-sweeping
+   cursor hits reject first. */
+#reject {
+  background: transparent;
+  border-color: var(--card-border-hover);
+  color: var(--text-secondary);
+}
+
+#reject:hover {
+  background: var(--surface-hover);
+}
+
+/* Anti-misclick layers: 700ms dwell + sending. opacity .5 and inert cursor. */
+#actions button.is-disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+#actions.is-sending {
+  opacity: 0.6;
+}
+
+#actions button.is-disabled:not(.stay-dim) {
+  opacity: 0.5;
+}
+
+/* Sending spinner: pure CSS ring on the primary button, no resources. */
+#actions.is-sending button {
+  position: relative;
+  color: transparent;
+}
+
+#actions.is-sending button::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 12px;
+  height: 12px;
+  margin: -6px 0 0 -6px;
+  border: 2px solid currentColor;
+  border-top-color: transparent;
+  border-radius: 50%;
+  animation: answer-spin 700ms linear infinite;
+}
+
+@keyframes answer-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* Result line replaces the buttons after a successful answer (design §4). */
+#actions.is-result button {
+  display: none;
+}
+
+#actions.is-result::before {
+  content: "";
+  display: block;
+}
+
+#actions.is-result::after {
+  content: attr(data-result-text);
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+  background: var(--surface-hover);
+  animation: result-in 160ms ease-out both;
+}
+
+#actions.is-result[data-result="approve"]::after {
+  color: #10b981;
+  background: color-mix(in srgb, #10b981 14%, transparent);
+}
+
+#actions.is-result[data-result="reject"]::after {
+  color: var(--text-secondary);
+  background: var(--surface-hover);
+}
+
+@keyframes result-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* Answered TTL: full-width green/gray sweep-out (1.2s scaleX to 0). */
+#ttl.is-done-approve {
+  background: linear-gradient(90deg, #10b981, #34d399);
+  animation: ttl-done 1200ms ease-out forwards;
+}
+
+#ttl.is-done-reject {
+  background: linear-gradient(90deg, var(--text-secondary), var(--text-muted));
+  animation: ttl-done 1200ms ease-out forwards;
+}
+
+@keyframes ttl-done {
+  from {
+    transform: scaleX(1);
+  }
+  to {
+    transform: scaleX(0);
+  }
 }
 
 /* --- ttl progress ------------------------------------------------------ */
@@ -344,5 +557,24 @@ body {
   #ttl {
     animation: none;
     width: 40%;
+  }
+
+  /* 0.13.0: every added motion cuts to an opacity switch (design §7). */
+  #ttl.is-done-approve,
+  #ttl.is-done-reject {
+    animation: none;
+    width: 40%;
+  }
+
+  #actions button {
+    transition: none;
+  }
+
+  #actions.is-sending button::after {
+    animation-duration: 2s;
+  }
+
+  #actions.is-result::after {
+    animation: none;
   }
 }

@@ -47,6 +47,47 @@ const MIN_TTL_MS = 1000;
 const MAX_TTL_MS = 60_000;
 
 /**
+ * 0.13.0 interactive card. The host injects `interactive.actions` per kind
+ * (design §9.3: the card never infers semantics on its own), and understands
+ * the new `answered choice=<...>` stdout line (design §9.4).
+ */
+const INTERACTIVE_ACTIONS = new Set(['allow', 'reject', 'approve', 'decline']);
+/** Which actions the host whitelists for which kind. */
+const KIND_ACTION_WHITELIST = {
+  approval: ['allow', 'reject'],
+  'plan-review': ['approve', 'decline'],
+};
+/** Valid `answered choice=` values, mirroring the card process's own check. */
+const ANSWER_CHOICES = new Set(['allowed-once', 'rejected', 'approve', 'decline']);
+/** Design §4: the host hides a successfully answered card after this long. */
+const ANSWER_HIDE_DELAY_MS = 1400;
+
+/**
+ * Parse the card process's `answered choice=<value>` line (0.13.0). Returns
+ * null for any other line; `ok` stays false for a syntactically valid line
+ * with an unknown choice value so /status can still expose the anomaly.
+ */
+export function parseAnsweredLine(line) {
+  if (typeof line !== 'string') return null;
+  const match = /^answered\s+choice=(\S*)$/.exec(line.trim());
+  if (!match) return null;
+  const choice = match[1];
+  return { choice, ok: ANSWER_CHOICES.has(choice) };
+}
+
+/** Host-side whitelist for the interactive payload field (pure, testable). */
+export function buildInteractiveField(kind, sessionId) {
+  const actions = KIND_ACTION_WHITELIST[kind];
+  if (!Array.isArray(actions) || actions.length === 0) return undefined;
+  return {
+    actions: [...actions],
+    ...(typeof sessionId === 'string' && sessionId
+      ? { sessionId: sessionId.length > 120 ? sessionId.slice(0, 120) : sessionId }
+      : {}),
+  };
+}
+
+/**
  * 0.7.1: a ready line may carry trailing diagnostics (`ready timing={...}`).
  * Only the `ready` prefix is contractual; anything after it is optional, and
  * unknown keys or unparsable JSON must never turn a successful reveal into a
@@ -269,6 +310,9 @@ export function createCard(options = {}) {
     prewarm = true,
     prewarmIdleMs,
     prewarmOptions = {},
+    // 0.13.0: how long the host waits before hiding a successfully answered
+    // card (design §4). Tests shrink it; production keeps the 1.4s default.
+    answerHideDelayMs = ANSWER_HIDE_DELAY_MS,
   } = options;
 
   let current = null;
@@ -276,6 +320,9 @@ export function createCard(options = {}) {
   let lastCard = null;
   let lastClick = null;
   let lastError = null;
+  /** 0.13.0: last `answered choice=` line the card emitted (design §9.5). */
+  let lastAnswer = null;
+  let answerHideTimer = null;
 
   /**
    * The resident card. A soft dependency by design: `show()` tries it first and
@@ -306,6 +353,33 @@ export function createCard(options = {}) {
     lastError = String(text);
     warn(lastError);
     return lastError;
+  }
+
+  /**
+   * 0.13.0: the card answered an interactive prompt. Record it for
+   * /status.card.lastAnswer (design §9.5: { choice, latencyMs, ok }) and start
+   * the design §4 hide window - success feedback stays visible ~1.4s, then the
+   * host closes the card (warm: pipe `close` op; cold: kill the child). The
+   * card process also runs its own fallback timer; whichever fires first wins
+   * and the other becomes a harmless no-op.
+   */
+  function recordAnswered(record, parsed) {
+    const at = now();
+    const shownAt = lastCard && lastCard.pid === record.pid ? lastCard.shownAt ?? lastCard.spawnedAt : null;
+    lastAnswer = {
+      choice: parsed.choice,
+      at,
+      latencyMs: shownAt !== null && Number.isFinite(shownAt) ? Math.max(0, at - shownAt) : null,
+      ok: parsed.ok === true,
+    };
+    if (parsed.ok !== true) return;
+    if (answerHideTimer) clearTimeout(answerHideTimer);
+    const delay = Number.isFinite(answerHideDelayMs) && answerHideDelayMs >= 0 ? answerHideDelayMs : ANSWER_HIDE_DELAY_MS;
+    answerHideTimer = setTimeout(() => {
+      answerHideTimer = null;
+      close('answered');
+    }, delay);
+    answerHideTimer.unref?.();
   }
 
   function resolve() {
@@ -383,6 +457,14 @@ export function createCard(options = {}) {
       if (record !== current) return;
       lastClick = { at: now(), action: 'close' };
       close('close');
+      return;
+    }
+
+    // 0.13.0: interactive answer echo (design §9.4). Handled for both the cold
+    // and the warm path below; here it only needs the record identity.
+    const answered = parseAnsweredLine(line);
+    if (answered) {
+      recordAnswered(record, answered);
       return;
     }
 
@@ -488,6 +570,13 @@ export function createCard(options = {}) {
     if (line === 'close') {
       lastClick = { at: now(), action: 'close' };
       if (lastCard) lastCard = { ...lastCard, visible: false, hidden: { at: now(), reason: 'close' } };
+      return;
+    }
+
+    // 0.13.0: interactive answer echo from the resident card.
+    const answered = parseAnsweredLine(line);
+    if (answered) {
+      recordAnswered(record, answered);
       return;
     }
 
@@ -598,8 +687,26 @@ export function createCard(options = {}) {
    * The one object both paths send. Field order and clamping are the 0.7.1
    * argv payload unchanged, so the card process parses either source the same
    * way (`--payload-b64` on the cold path, `{"op":"show", ...}` on the pipe).
+   *
+   * 0.13.0 adds two optional interactive-card fields. `interactive` is the
+   * host-computed whitelist (lib/index.js built it via buildInteractiveField);
+   * this last stop only re-validates the shape so garbage can never reach the
+   * renderer. `stackCount` feeds the design §6 "+N" badge (only meaningful >=2).
    */
   function buildOutbound(payload, theme) {
+    const interactive =
+      payload.interactive && typeof payload.interactive === 'object' && !Array.isArray(payload.interactive) && Array.isArray(payload.interactive.actions)
+        ? {
+            actions: payload.interactive.actions.filter((action) => INTERACTIVE_ACTIONS.has(action)),
+            ...(typeof payload.interactive.sessionId === 'string' && payload.interactive.sessionId
+              ? { sessionId: payload.interactive.sessionId.slice(0, 120) }
+              : {}),
+          }
+        : undefined;
+    const rawStack = Number(payload.stackCount);
+    const stackCount = typeof payload.stackCount === 'number' && Number.isFinite(rawStack)
+      ? Math.max(0, Math.min(99, Math.trunc(rawStack)))
+      : 0;
     return {
       title: clampText(payload.title, 120) || 'DeepSeek Harness',
       body: clampText(payload.body, 200),
@@ -612,6 +719,12 @@ export function createCard(options = {}) {
       // 0.11.0 D4: where the page-half theme probe got its answer, carried all
       // the way into /status so a wrong-theme card can be explained.
       themeSource: THEME_SOURCES.has(payload.themeSource) ? payload.themeSource : null,
+      // Omitted entirely when the host did not whitelist this kind, so old
+      // cards keep byte-identical payloads. The kind gate here mirrors
+      // buildInteractiveField: only approval / plan-review may carry actions,
+      // so a page half bug can never light up buttons on a guide card.
+      ...(interactive && interactive.actions.length > 0 && KIND_ACTION_WHITELIST[payload.kind] ? { interactive } : {}),
+      ...(stackCount >= 2 ? { stackCount } : {}),
     };
   }
 
@@ -825,6 +938,9 @@ export function createCard(options = {}) {
       electronError: resolved.ok ? null : resolved.error,
       lastCard: lastCard ? { ...lastCard } : null,
       lastClick: lastClick ? { ...lastClick } : null,
+      // 0.13.0 design §9.5: last interactive answer the card reported, so the
+      // browser half can act on it and /status.card carries the evidence.
+      lastAnswer: lastAnswer ? { ...lastAnswer } : null,
       lastError,
       // 0.8.0: everything about the resident card, including why it is not
       // being used (lastError) and how often it actually saved a cold start.
@@ -851,6 +967,10 @@ export function createCard(options = {}) {
   /** Kill a live card and the resident (plugin unload). */
   function dispose() {
     disposed = true;
+    if (answerHideTimer) {
+      clearTimeout(answerHideTimer);
+      answerHideTimer = null;
+    }
     const result = close('dispose');
     resident.dispose();
     current = null;

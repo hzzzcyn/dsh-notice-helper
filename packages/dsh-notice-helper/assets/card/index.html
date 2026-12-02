@@ -10,12 +10,15 @@
     <title>DSH 提醒</title>
   </head>
   <body>
-    <!-- One card, no interaction besides click-to-return and close. All six
-         kind glyphs live in the document and CSS shows exactly one, so nothing
-         is injected through innerHTML at runtime. -->
+    <!-- One card, no interaction besides click-to-return, answer buttons and
+         close. All glyphs live in the document and CSS shows exactly the ones
+         the current state needs, so nothing is injected through
+         DOM-string APIs at
+         runtime. -->
     <main id="card" data-kind="other" role="status" aria-live="polite">
       <span id="accent" aria-hidden="true"></span>
       <section id="content">
+        <p id="answerStatus" hidden></p>
         <div id="head">
           <span id="icon" aria-hidden="true">
             <svg class="glyph" data-kind-icon="approval" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -59,9 +62,21 @@
           </button>
         </div>
         <p id="body"></p>
+        <p id="cmdSummary" hidden></p>
         <div id="meta">
-          <span id="label"></span>
-          <span id="hint">点击回到 DSH</span>
+          <span id="stackWrap" hidden>
+            <svg id="stackIcon" viewBox="0 0 12 12" aria-hidden="true">
+              <rect x="3.2" y="1.6" width="7.2" height="7.2" rx="1.4" />
+              <rect x="1.6" y="3.2" width="7.2" height="7.2" rx="1.4" />
+            </svg>
+            <span id="label"></span>
+          </span>
+          <span id="stackBadge" hidden></span>
+          <span id="hint">点击回到 DSH 回答 →</span>
+        </div>
+        <div id="actions" hidden>
+          <button id="approve" type="button"></button>
+          <button id="reject" type="button"></button>
         </div>
       </section>
       <span id="ttl" aria-hidden="true"></span>
