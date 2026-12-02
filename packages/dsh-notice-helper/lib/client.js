@@ -1024,6 +1024,14 @@ window.__ModuleLoader__.load({
         card.prewarm = afterPrewarm;
         cardChanged = true;
       }
+      // 0.12.0: the bootstrap switch diffs exactly like prewarm (boolean,
+      // missing field counts as on).
+      const beforeBootstrap = isPlainObject(from.card) ? from.card.bootstrapDownload : undefined;
+      const afterBootstrap = isPlainObject(to.card) ? to.card.bootstrapDownload : undefined;
+      if (typeof afterBootstrap === 'boolean' && afterBootstrap !== beforeBootstrap) {
+        card.bootstrapDownload = afterBootstrap;
+        cardChanged = true;
+      }
       // 0.8.3: theme is a string enum; only a real value change is sent.
       const beforeTheme = isPlainObject(from.card) ? from.card.theme : undefined;
       const afterTheme = isPlainObject(to.card) ? to.card.theme : undefined;
@@ -1084,6 +1092,18 @@ window.__ModuleLoader__.load({
       const next = cloneConfig(config);
       if (!isPlainObject(next.card)) next.card = {};
       next.card.prewarm = next.card.prewarm === false;
+      return next;
+    }
+
+    /**
+     * 0.12.0: flip `card.bootstrapDownload` in a copy. Default on; an old
+     * config file without the field also counts as on. Turning it off does
+     * not kill a download already in flight — the host finishes it.
+     */
+    function toggleCardBootstrap(config) {
+      const next = cloneConfig(config);
+      if (!isPlainObject(next.card)) next.card = {};
+      next.card.bootstrapDownload = next.card.bootstrapDownload === false;
       return next;
     }
 
@@ -1154,6 +1174,35 @@ window.__ModuleLoader__.load({
       }
     }
 
+    /**
+     * 0.12.0: settings-page text for the bootstrap state machine. Pure so
+     * settings-sim can assert every state's wording without a DOM.
+     */
+    function bootstrapStatusText(snapshot) {
+      const snap = isPlainObject(snapshot) ? snapshot : {};
+      const state = typeof snap.state === 'string' ? snap.state : 'idle';
+      if (state === 'disabled') return { text: '自动下载已关闭', failed: false };
+      if (state === 'downloading') {
+        const pct = typeof snap.progressPct === 'number' && snap.progressPct >= 0 ? Math.round(snap.progressPct) : null;
+        return { text: pct !== null ? '下载中 ' + pct + '%' : '下载中…', failed: false };
+      }
+      if (state === 'checking' || state === 'extracting' || state === 'verifying') {
+        return { text: '准备中…', failed: false };
+      }
+      if (state === 'ready') return { text: '就绪', failed: false };
+      if (state === 'failed') {
+        const detail = typeof snap.error === 'string' && snap.error ? snap.error : '未知原因';
+        return { text: '下载失败：' + detail, failed: true };
+      }
+      return { text: '空闲', failed: false };
+    }
+
+    /** Mid-flight states keep the settings page polling for fresh progress. */
+    function bootstrapIsBusy(snapshot) {
+      const state = isPlainObject(snapshot) && typeof snapshot.state === 'string' ? snapshot.state : '';
+      return state === 'checking' || state === 'downloading' || state === 'extracting' || state === 'verifying';
+    }
+
     /** Fill in anything the host left out so the component never reads undefined. */
     function normalizeConfig(raw) {
       const config = isPlainObject(raw) ? raw : {};
@@ -1180,6 +1229,7 @@ window.__ModuleLoader__.load({
           ttlMs: clampTtlInput(card.ttlMs === undefined ? TTL_DEFAULT : card.ttlMs),
           suppressWhenFocused: card.suppressWhenFocused !== false,
           prewarm: card.prewarm !== false,
+          bootstrapDownload: card.bootstrapDownload !== false,
           theme: CARD_THEME_OPTIONS.some((option) => option.value === card.theme) ? card.theme : CARD_THEME_DEFAULT,
         },
       };
@@ -1473,6 +1523,8 @@ window.__ModuleLoader__.load({
         const [deletingId, setDeletingId] = useState(null);
         const [previewing, setPreviewing] = useState(null);
         const [diagOpen, setDiagOpen] = useState(false);
+        // 0.12.0: bootstrap state machine snapshot from GET/POST /config.
+        const [bootstrap, setBootstrap] = useState(null);
 
         const showConfig = useCallback((next) => {
           configRef.current = next;
@@ -1537,6 +1589,7 @@ window.__ModuleLoader__.load({
               configError: typeof result.configError === 'string' ? result.configError : '',
               probe: Array.isArray(result.probe) ? result.probe : [],
             });
+            setBootstrap(isPlainObject(result.bootstrap) ? result.bootstrap : null);
           }
           return true;
         }, []);
@@ -1577,7 +1630,8 @@ window.__ModuleLoader__.load({
               configRef.current = normalized;
               persistedRef.current = normalized;
               setConfig(normalized);
-            } else if (persistedRef.current) {
+            }
+            if (isPlainObject(result.bootstrap)) setBootstrap(result.bootstrap); else if (persistedRef.current) {
               const merged = cloneConfig(persistedRef.current);
               if (patch.enabled) merged.enabled = Object.assign({}, merged.enabled, patch.enabled);
               if (patch.sounds) merged.sounds = Object.assign({}, merged.sounds, patch.sounds);
@@ -1627,6 +1681,27 @@ window.__ModuleLoader__.load({
           setConfig(next);
           setNotice(null);
           submit(buildPatch(next, persistedRef.current || base));
+        }, [submit]);
+
+        /** 0.12.0 「自动下载 Electron」：只翻 card.bootstrapDownload 一个字段。 */
+        const toggleBootstrap = useCallback(() => {
+          const base = configRef.current;
+          if (!base) return;
+          const next = toggleCardBootstrap(base);
+          configRef.current = next;
+          setConfig(next);
+          setNotice(null);
+          submit(buildPatch(next, persistedRef.current || base));
+        }, [submit]);
+
+        /**
+         * 0.12.0 「立即下载/重试」：one-shot action flag on POST /config. The
+         * response's bootstrap snapshot (absorbed by submit) shows the new
+         * state immediately; busy polling below keeps the page updated after.
+         */
+        const retryBootstrap = useCallback(async () => {
+          setNotice(null);
+          await submit({ bootstrapRetry: true });
         }, [submit]);
 
         /** 「卡片主题」：三选一，只翻 card.theme 一个字段。 */
@@ -1769,6 +1844,17 @@ window.__ModuleLoader__.load({
             }
           };
         }, [load]);
+
+        // 0.12.0: while a bootstrap download is in flight, poll every 2 s so
+        // the progress line moves. Idles down to nothing when not busy.
+        useEffect(() => {
+          if (!bootstrapIsBusy(bootstrap)) return undefined;
+          const pollTimer = setTimeout(() => {
+            if (!mountedRef.current) return;
+            refresh();
+          }, 2000);
+          return () => clearTimeout(pollTimer);
+        }, [bootstrap, refresh]);
 
         function textNotice() {
           if (!notice || !notice.text) return null;
@@ -1948,7 +2034,34 @@ window.__ModuleLoader__.load({
                   checked: config.card.prewarm !== false,
                   label: '预热常驻（弹得更快）开关',
                   onToggle: togglePrewarm,
-                }))));
+                }))),
+            h('div', { style: UI.row },
+              h('div', { style: UI.rowText },
+                h('div', { style: UI.rowLabel }, '自动下载 Electron'),
+                h('div', { style: UI.rowHint }, '没有 electron.exe 时自动从 npmmirror 下载一份（与 dsh-pet 共享）；关掉后缺 electron 就只记诊断，不再下载')),
+              h('div', { style: UI.rowControl },
+                h(Switch, {
+                  checked: config.card.bootstrapDownload !== false,
+                  label: '自动下载 Electron 开关',
+                  onToggle: toggleBootstrap,
+                }))),
+            (() => {
+              const snapshot = isPlainObject(bootstrap) ? bootstrap : {};
+              const view = bootstrapStatusText(snapshot);
+              const running = bootstrapIsBusy(snapshot) || snapshot.running === true;
+              return h('div', { style: UI.row },
+                h('div', { style: UI.rowText },
+                  h('div', { style: UI.rowLabel }, 'Electron 下载'),
+                  h('div', { style: UI.rowHint },
+                    view.failed ? h('span', { style: UI.error }, view.text) : view.text)),
+                h('div', { style: UI.rowControl },
+                  h('button', {
+                    type: 'button',
+                    style: UI.button,
+                    disabled: running,
+                    onClick: retryBootstrap,
+                  }, view.failed || snapshot.state === 'disabled' || snapshot.state === 'idle' ? '立即下载' : '后台进行中…')));
+            })());
         }
 
         const GROUP_DETAILS = { flash: flashDetails, sound: soundDetails, card: cardDetails };
@@ -2093,6 +2206,10 @@ window.__ModuleLoader__.load({
       toggleCardSuppress,
       // 0.8.0: the resident-card switch, kept next to its sibling on purpose.
       toggleCardPrewarm,
+      // 0.12.0: electron bootstrap switch + status wording (pure helpers).
+      toggleCardBootstrap,
+      bootstrapStatusText,
+      bootstrapIsBusy,
       // 0.9.0: green-dot edge reader + host outcome -> card kind map.
       completionIds,
       COMPLETION_SOUND_KIND,

@@ -32,8 +32,10 @@ import { fileURLToPath } from 'node:url';
 
 import { createPresenter } from './presenter.js';
 import { createCard } from './card.js';
+import { createElectronBootstrap } from './bootstrap.js';
 import { createConfigStore, DEFAULTS, SCENARIOS, scenarioForKind, validateSound } from './config.js';
 import { addCustom, listBuiltins, listCustom, removeCustom } from './sounds.js';
+import { checkRequestTrust } from './request-trust.js';
 
 export const name = 'dsh-notice-helper';
 export const inject = ['webServer'];
@@ -68,7 +70,11 @@ const MERGE_WINDOW_MS = 30_000;
 // ring below keeps the last 10 notifications with every decision attached, so a
 // wrong screen / wrong theme can be explained after the fact.
 const MAX_EVENTS = 10;
-const FALLBACK_VERSION = '0.11.0';
+const FALLBACK_VERSION = '0.12.0';
+// 0.12.0 request trust fence: ring-buffer cap for rejected requests and the
+// escape-hatch env var (comma-separated extra host[:port] authorities).
+const MAX_TRUST_REJECTS = 10;
+const TRUST_HOSTS_ENV = 'DSH_NOTICE_TRUST_HOSTS';
 
 /** Default body text when the page half sends no preview. */
 const KIND_BODY = {
@@ -170,6 +176,9 @@ function effectiveSettings(config, env = process.env) {
     // `!== false` on purpose: an older config file has no card.prewarm at all,
     // and a missing field must mean "on" (the default), not "off".
     prewarm: { value: config.card.prewarm !== false, source: 'config' },
+    // 0.12.0: same tolerance — an older config file has no bootstrapDownload
+    // field and the default is on (fetch electron once when it is missing).
+    bootstrapDownload: { value: config.card.bootstrapDownload !== false, source: 'config' },
     // 0.8.3: the configured override (not the per-event resolved value). A
     // missing/legacy field reads as 'follow', i.e. keep the page-half probe.
     cardTheme: {
@@ -491,6 +500,46 @@ function install(ctx) {
     warmCard();
   }
 
+  // --- 0.12.0 electron bootstrap -------------------------------------------
+  // One controller for the plugin's whole lifetime. It never throws and never
+  // touches the notification chain: a failed download only shows up in
+  // /status.card.bootstrap and on the settings page.
+  const bootstrap = createElectronBootstrap({ log });
+
+  function isPlainObjectLocal(value) {
+    return typeof value === 'object' && value !== null && !Array.isArray(value);
+  }
+
+  /**
+   * Trigger a download when it makes sense. Fire-and-forget on purpose: the
+   * caller (a card.show() that just answered no-electron) must not wait for a
+   * 100 MB download. Gate order = cheap first: switch off > already running >
+   * exe already present.
+   */
+  function maybeBootstrap(source = 'auto') {
+    try {
+      if (settings.bootstrapDownload?.value !== true) return { started: false, reason: 'disabled' };
+      const started = bootstrap.maybeStart(source);
+      if (started.started) log(`[dsh-notice-helper] bootstrap started (${source}), attempt ${started.status.attempt}`);
+      return started;
+    } catch (err) {
+      history.lastError = presenter.noteError('bootstrap.start', err);
+      return { started: false, reason: 'bootstrap-threw', error: errText(err) };
+    }
+  }
+
+  /** Settings-page 「立即下载/重试」: bypasses the disabled state explicitly. */
+  function manualBootstrapRetry() {
+    try {
+      const started = bootstrap.manualStart();
+      if (started.started) log(`[dsh-notice-helper] bootstrap started (manual), attempt ${started.status.attempt}`);
+      return started;
+    } catch (err) {
+      history.lastError = presenter.noteError('bootstrap.manual', err);
+      return { started: false, reason: 'bootstrap-threw', error: errText(err) };
+    }
+  }
+
   // Plugin load: get the resident card up while nothing is happening, so the
   // first real event is already on the fast path.
   warmCard();
@@ -519,6 +568,24 @@ function install(ctx) {
     events.push({ at: Date.now(), display: null, displayIndex: null, ...entry });
     if (events.length > MAX_EVENTS) events.splice(0, events.length - MAX_EVENTS);
     return events[events.length - 1];
+  };
+
+  // 0.12.0 request trust fence: rejected-request diagnostics (ring buffer,
+  // in-memory only, resets when the plugin reloads) plus the per-request read
+  // of the DSH_NOTICE_TRUST_HOSTS escape hatch.
+  const trust = { rejected: 0, recent: [] };
+  const noteTrustReject = (fence, host, origin) => {
+    trust.rejected += 1;
+    trust.recent.push({ time: Date.now(), fence, host, origin });
+    if (trust.recent.length > MAX_TRUST_REJECTS) trust.recent.splice(0, trust.recent.length - MAX_TRUST_REJECTS);
+  };
+  const trustEnvHosts = () => {
+    try {
+      const raw = process.env?.[TRUST_HOSTS_ENV];
+      return typeof raw === 'string' ? raw : '';
+    } catch {
+      return '';
+    }
   };
 
   /**
@@ -790,9 +857,15 @@ function install(ctx) {
       target: session.target,
       page: page.latest,
       pageLog: page.log,
-      card: { ...cardStatus, suppression },
+      card: { ...cardStatus, suppression, bootstrap: bootstrap.status() },
       merges,
       events,
+      // 0.12.0 request trust fence diagnostics: how many requests were
+      // rejected so far and the last 10 with time/fence/host/origin.
+      security: {
+        rejected: trust.rejected,
+        recent: trust.recent.map((entry) => ({ ...entry })),
+      },
       config: configStatus,
       lastEvent: history.lastEvent,
       lastFlash: session.lastFlash,
@@ -946,6 +1019,10 @@ function install(ctx) {
     // 0.11.0 D3: only a card that really appeared opens the merge window.
     const shown = cardResult?.spawned === true || cardResult?.warm === true;
     if (sessionId && shown) sessionCardAt.set(sessionId, Date.now());
+    // 0.12.0 bootstrap: a no-electron miss is the trigger to fetch electron in
+    // the background. Fire-and-forget — this response must not wait for a
+    // download, and the body below stays byte-identical to 0.11.0.
+    if (cardResult?.reason === 'no-electron') maybeBootstrap('auto');
     noteEvent({
       event: 'attention',
       theme: cardTheme,
@@ -1332,6 +1409,9 @@ function install(ctx) {
       configDir: config.dir,
       probe: config.probe,
       configError: config.lastError ?? configLoadError,
+      // 0.12.0: bootstrap state for the settings page (idle/downloading x%/
+      // ready/failed reason). Diagnostics only.
+      bootstrap: bootstrap.status(),
     });
   };
 
@@ -1372,7 +1452,29 @@ function install(ctx) {
       warmCard();
     }
 
-    sendJson(res, 200, { ok: true, config: result.config, changed: result.changed });
+    // 0.12.0 bootstrap switch: off stops future auto-triggers (a running
+    // download finishes, it is not killed mid-flight); on arms the gate and,
+    // when the exe is still missing, starts a fetch right away.
+    if (result.changed.includes('card.bootstrapDownload')) {
+      settings = effectiveSettings(config.get());
+      bootstrap.setEnabled(settings.bootstrapDownload.value);
+      if (settings.bootstrapDownload.value) maybeBootstrap('config');
+    }
+
+    // 0.12.0 manual「立即下载/重试」: POST /config with { bootstrapRetry: true }
+    // runs the same single-flight pipeline tagged 'manual'.
+    if (body.value && body.value.bootstrapRetry === true) {
+      manualBootstrapRetry();
+    }
+
+    // Always carry a fresh snapshot: toggling the switch can start a download,
+    // and the settings page renders the new state without a second GET.
+    sendJson(res, 200, {
+      ok: true,
+      config: result.config,
+      changed: result.changed,
+      bootstrap: bootstrap.status(),
+    });
   };
 
   const handlePreview = async (req, res) => {
@@ -1483,6 +1585,19 @@ function install(ctx) {
 
   const handler = async (req, res) => {
     try {
+      // 0.12.0 request trust fence: DNS-rebinding / drive-by defense, checked
+      // before any URL or body parsing. Untrusted -> bare 403, never CORS.
+      const verdict = checkRequestTrust(req, { origin: readOrigin(ctx), extraHosts: trustEnvHosts() });
+      if (!verdict.trusted) {
+        const reqHeaders = (req && typeof req === 'object' && req.headers) || {};
+        noteTrustReject(
+          verdict.fence,
+          typeof reqHeaders.host === 'string' ? reqHeaders.host : null,
+          typeof reqHeaders.origin === 'string' ? reqHeaders.origin : null,
+        );
+        sendJson(res, 403, { ok: false, reason: 'untrusted-request', fence: verdict.fence });
+        return;
+      }
       const url = new URL(req.url ?? '/', 'http://localhost');
       const rest = normalizeRest(url.pathname);
 
@@ -1559,6 +1674,12 @@ function install(ctx) {
     }
   };
 
+  // 0.12.0: if electron.exe is missing at load time, start fetching it now so
+  // the first event does not have to be the trigger. All gates apply (switch,
+  // single-flight, reuse check); a failure only shows in /status. Placed at
+  // the end of install() so every binding above already exists.
+  maybeBootstrap('auto');
+
   // One effect, two cleanups: the route and any live card child. Keeping it to
   // a single ctx.effect() also keeps the offline loader self-check simple.
   ctx.effect(() => {
@@ -1577,6 +1698,11 @@ function install(ctx) {
         card.dispose();
       } catch (err) {
         log(`[dsh-notice-helper] card dispose: ${errText(err)}`);
+      }
+      try {
+        bootstrap.dispose();
+      } catch (err) {
+        log(`[dsh-notice-helper] bootstrap dispose: ${errText(err)}`);
       }
       disposeSessionEvent();
     };

@@ -14,7 +14,7 @@
 | 表现层 | `lib/presenter.js` | 同上（懒加载 `electron`，再退 koffi → `user32.dll`） | 任务栏闪烁、提示音、前台窗口查询、点击回前台 | 退化为浏览器 `Notification` |
 | 卡片层 | `lib/card.js` + `assets/card/*` | 宿主 spawn 出的独立 `electron.exe` 子进程 | 右下角置顶通知卡：8s 自动收、悬停暂停、点击回 DSH | 不弹卡片，闪窗 + 声音照常 |
 
-四层都在插件包内，**不落地 exe、不开监听端口、不写 `%APPDATA%`、不碰托盘**。卡片用的是本机已有的 `electron.exe`（dsh-pet 下载），不是本包产物。
+四层都在插件包内，**不开监听端口、不写 `%APPDATA%`、不碰托盘**。卡片用的 `electron.exe` 本机没有时，`lib/bootstrap.js`（0.12.0）可自举下载一份到 `~/.dsh/electron/electron.exe`（npmmirror 镜像 + SHASUMS256 校验，与 dsh-pet 共享同一路径，已有现成 exe 则直接复用）；下载过程原子、单飞，失败只进 `/status.card.bootstrap` 诊断，绝不阻塞或拖挂通知主链路。
 
 观察层的**加载形态**：`lib/client.js` 由宿主当经典脚本执行，自注册 `window.__ModuleLoader__.load({ id: 'dsh-notice-helper', factory })`，导出走 `module.exports.{name, inject, apply}` —— **不是 ESM**。上一版误写成 ESM，`export const inject` 一行就让整个 `web boot` 失败（`Uncaught SyntaxError: Unexpected token 'export'`，2026-11-19，详见 `docs/PLUGIN-DEV.md` 第 0 节）。宿主半 `lib/index.js` 仍是常规 ESM，两半机制不同，不要互相抄。ABI 由 `docs/evidence/client-loader-sim.mjs` 用假加载器执行真文件守住。
 
@@ -194,7 +194,7 @@ DSH 桌面版把宿主当纯 Node 跑（`ELECTRON_RUN_AS_NODE`），`require('el
 ## 卡片层实现要点（0.3.0）
 
 - **为什么是子进程**：宿主是 `ELECTRON_RUN_AS_NODE`，没有 `BrowserWindow`；页面半的 DOM 出不了 DSH 窗口。详见 `docs/DECISIONS.md` D8。
-- **Electron 路径**：`DSH_NOTICE_ELECTRON` → `~/.dsh/electron/electron.exe` → `<resourcesPath>/electron.exe`，第一个存在的即用；都没有就 `{spawned:false, reason:'no-electron'}`，不抛异常。
+- **Electron 路径**：`DSH_NOTICE_ELECTRON` → `~/.dsh/electron/electron.exe` → `<resourcesPath>/electron.exe`，第一个存在的即用；都没有就 `{spawned:false, reason:'no-electron'}`，不抛异常。0.12.0 起 `no-electron` 会触发 `lib/bootstrap.js` 自举下载（设置页「桌面卡片」组可关，关闭后维持原行为只记诊断），成功后下一次 `show()` 即可用；下载进行中 `show()` 行为与 0.11 完全一致（不等待、不阻塞）。
 - **payload 走 argv 的 base64url 参数**（0.3.1 定案）：`[main.cjs, '--payload-b64', <base64url(JSON)>]`，字段 `title/body/kind/count/hwnd/anchorRect/ttlMs/theme`。**不能走 stdin**：Windows 上 Electron 主进程收不到 piped stdin（`dsh-pet/lib/index.js:3463` 注释原话「不走 stdin —— Electron 主进程收不到 piped stdin」，它因此改用 HTTP 回调）；**也不能走裸 JSON 命令行**：引号、中文、长度都会被 cmd 转义搞坏。base64url 只含 `[A-Za-z0-9_-]`，无转义风险；`main.cjs` 保留 stdin 读法作兜底。反方向 stdout 是可靠的（dsh-pet 就靠 `child.stdout` 收协议行）。
 - **必须删掉子进程环境里的 `ELECTRON_RUN_AS_NODE`**：宿主带着这个变量，直接继承会让 `electron.exe` 当 Node 跑，窗口永远不出现。
 - **单实例**：宿主只留一个 child；新的 attention 先 `kill()` 旧的再 spawn，连续事件不堆卡片。

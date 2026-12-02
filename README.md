@@ -1,6 +1,6 @@
 # dsh-notice-helper
 
-给 DeepSeek Harness 桌面版补上「待办提醒」：**任务栏闪烁 + 提示音 + 右下角置顶卡片**，并在**任务完成时**弹成功/失败通知。不落地 exe、不开额外端口、不改 DSH 安装包。
+给 DeepSeek Harness 桌面版补上「待办提醒」：**任务栏闪烁 + 提示音 + 右下角置顶卡片**，并在**任务完成时**弹成功/失败通知。不开额外端口、不改 DSH 安装包。
 
 ## 功能
 
@@ -11,6 +11,8 @@
 | 子智能体 / 后台任务完成 | **静默**（不闪、不响、不弹卡），只对主任务提醒 |
 
 卡片特性：置顶但不抢焦点、8 秒自动收起、悬停暂停、主题三选一（跟随 DSH / 白色 / 黑色）、预热常驻（弹卡延迟约百毫秒级）。
+
+桌面卡片依赖 electron.exe：插件按 `DSH_NOTICE_ELECTRON` 环境变量 → `~/.dsh/electron/electron.exe` → DSH 资源目录的顺序探测。一个都没有时，插件可**自举下载**（默认开，设置页「桌面卡片」组可关）：从 npmmirror electron 镜像拉取官方 zip，校验 SHASUMS256 后原子落盘到 `~/.dsh/electron/electron.exe`，**与 dsh-pet 插件共享同一路径**——装了 dsh-pet 的机器上检测到现成 exe 会直接复用，绝不重复下载；下载进度与失败原因见 `/status.card.bootstrap` 与设置页状态行。任务栏闪烁与提示音走 koffi/user32，与 electron 无关，自举失败不影响它们。
 
 ## 架构
 
@@ -88,6 +90,7 @@ curl.exe -X POST http://127.0.0.1:<端口>/dsh-notice-helper/event `
 | `/status` 404 | 插件没装上：查 `cordis.patch.yml` 的 insert 块、`node_modules` 的 junction、DSH 是否重启过 |
 | 没任何提醒 | 页面半探测失败：开控制台看 `[dsh-notice-helper]` 的 warn，确认 `sessionStatus` 接口存在 |
 | 卡片不弹但闪了/响了 | 看 `/status.card` 与 `/status.completion` 的诊断字段；卡片由宿主 spawn 本机 electron.exe 独立窗口，确认 electron 可执行路径可达 |
+| 卡片不弹且 `/status.card.electronError` 是 no-electron | 设置页「桌面卡片 → Electron 下载」看自举状态；或点「立即下载」手动触发；完成后 `/status.card.electronPath` 应指向 `~/.dsh/electron/electron.exe` |
 | DSH 崩了 | 先删 patch 块重启，再看宿主日志里 `[dsh-notice-helper]` 的异常栈 |
 
 ## 开发约定
