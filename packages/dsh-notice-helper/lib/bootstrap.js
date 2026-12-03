@@ -5,9 +5,8 @@
  * three candidates; when all three are missing, `card.show()` answers
  * { spawned: false, reason: 'no-electron' } and the card never appears. This
  * module fills that gap: it downloads one electron build from the npmmirror
- * mirror (the same source dsh-pet uses), verifies SHASUMS256.txt, and lands
- * exactly one file at ~/.dsh/electron/electron.exe — the same path dsh-pet
- * manages, so the two plugins share one download.
+ * mirror, verifies SHASUMS256.txt, and lands
+ * exactly one file at ~/.dsh/electron/electron.exe — one landing spot for the plugin's own use.
  *
  * Zero runtime dependencies (hard rule): the zip is unpacked with the OS tar
  * (bsdtar on Windows Server 2019+ / Windows 10 1803+ reads zip archives;
@@ -36,10 +35,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { setTimeout as rawSetTimeout, clearTimeout as rawClearTimeout } from 'node:timers';
 
-/** Where dsh-pet and this plugin both land electron.exe. */
+/** Where this plugin lands its own electron.exe. */
 export const ELECTRON_VERSION = '43.3.0';
 export const ELECTRON_MIRROR = 'https://npmmirror.com/mirrors/electron/';
-/** Per-attempt timeout. dsh-pet uses 10 minutes for the same file. */
+/** Per-attempt timeout. 10 minutes for a ~110 MB download. */
 const DOWNLOAD_TIMEOUT_MS = 10 * 60 * 1000;
 /** Retries per attempt (network hiccups), between attempt stages. */
 const MAX_RETRIES = 2;
@@ -48,15 +47,11 @@ const RETRY_DELAY_MS = 2000;
 const MAX_WAITERS = 100;
 
 /**
- * Resolve ~/.dsh/electron. honours DSH_HOME exactly like dsh-pet does
- * (dshHomeDir() in dsh-pet/lib/app.js), so both plugins agree on one landing
- * spot even in profile-mode DSH installs.
- */
+ * Resolve ~/.dsh/electron for the plugin's own card.\r\n */
 /**
  * Landing dir must match card.js candidate #2 exactly: <home>\.dsh\electron.
  * DSH_HOME is deliberately NOT consulted: card.js resolves its candidates from
- * homedir only, and a download card.js cannot see is worthless. On every normal
- * machine DSH_HOME is <home>\.dsh, so this equals dsh-pet's location anyway.
+ * homedir only, and a download card.js cannot see is worthless.
  */
 export function electronLandingDir(_env = process.env, homedirImpl = os.homedir) {
   return path.join(homedirImpl(), '.dsh', 'electron');

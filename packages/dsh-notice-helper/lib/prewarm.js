@@ -29,8 +29,10 @@
 import { spawn as nodeSpawn } from 'node:child_process';
 import { connect as nodeConnect } from 'node:net';
 
-/** A resident card is retired after this much inactivity. */
-export const PREWARM_IDLE_MS = 5 * 60 * 1000;
+/** A resident card is retired after this much inactivity. 0.13.1: 10 min -
+ * the 5 min default let the resident die between two events and the next show
+ * paid a full cold start again (real-machine /status: prewarm.mode='off'). */
+export const PREWARM_IDLE_MS = 10 * 60 * 1000;
 /** argv marker: start in standby mode instead of showing a payload. */
 export const PREWARM_FLAG = '--prewarm';
 /** argv marker: `--pipe-name=<\\.\pipe\...>` the child must listen on. */
@@ -187,6 +189,8 @@ export function createPrewarm(options = {}) {
   let shownCount = 0;
   let coldSpawns = 0;
   let lastError = null;
+  /** 0.13.1: why the last resident died ('idle'|'exited'|'disabled'|...). */
+  let lastExitReason = null;
 
   function warn(line) {
     try {
@@ -345,6 +349,9 @@ export function createPrewarm(options = {}) {
       if (!record.closedReason) {
         record.closedReason = wasReady ? 'exited' : 'exited-early';
       }
+      // 0.13.1: keep the reason after the record itself is gone - /status must
+      // be able to explain a prewarm.mode='off' (real-machine item 5).
+      lastExitReason = record.closedReason;
       if (!wasReady && !deliberate) {
         const tail = record.stderr ? `: ${record.stderr.slice(-300)}` : '';
         noteError(`prewarm exited before ready (code ${code ?? 'null'}${signal ? `, signal ${signal}` : ''})${tail}`);
@@ -640,6 +647,9 @@ export function createPrewarm(options = {}) {
       warmShows,
       coldSpawns,
       lastError,
+      // 0.13.1: 'idle' | 'exited' | 'exited-early' | 'disabled' | 'dispose' |
+      // 'shutdown' | 'pipe-error' | ... - why the previous resident is gone.
+      lastExitReason,
       // Extra diagnostics; harmless for the /status contract above.
       mode: !resident ? 'off' : resident.closing ? 'exiting' : live ? (resident.connected ? 'warm' : 'starting') : 'exiting',
       shownCount,

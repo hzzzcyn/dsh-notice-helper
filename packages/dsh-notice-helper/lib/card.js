@@ -15,7 +15,7 @@
  *     start as a Node runtime and never open a window;
  *   - the payload travels as one base64url argument, never as raw JSON and
  *     never on stdin: an Electron main process on Windows does not receive a
- *     piped stdin (dsh-pet documents the same limitation and answers over
+ *     piped stdin (Windows piped-stdin limitation; answers over
  *     HTTP instead), while stdout *is* readable. Raw JSON on the command line
  *     would be mangled by cmd.exe escaping and by Chinese code pages.
  *   - dispose() kills a live child so DSH unload leaves nothing behind.
@@ -39,12 +39,13 @@ export const MAX_STDERR_CHARS = 4096;
 export const PAYLOAD_FLAG = '--payload-b64';
 
 const CARD_MAIN = fileURLToPath(new URL('../assets/card/main.cjs', import.meta.url));
-const KINDS = new Set(['approval', 'question', 'plan-review', 'other']);
+const KINDS = new Set(['approval', 'question', 'plan-review', 'other', 'complete', 'failed']);
 /** Theme values the card process understands; 'system' follows the Windows setting. */
 const THEMES = new Set(['dark', 'light', 'system']);
 const THEME_SOURCES = new Set(['attr', 'cache', 'system']);
 const MIN_TTL_MS = 1000;
-const MAX_TTL_MS = 60_000;
+/** 0.13.1: 30 min - the settings page now offers up to 1800 s (0 = never). */
+const MAX_TTL_MS = 1_800_000;
 
 /**
  * 0.13.0 interactive card. The host injects `interactive.actions` per kind
@@ -160,6 +161,9 @@ function normalizeRect(value) {
 
 function normalizeTtl(value, fallback = DEFAULT_TTL_MS) {
   const number = Number(value);
+  // 0.13.1: ttlMs=0 is a deliberate "never auto-hide" (approval cards), not a
+  // missing value - keep it instead of folding it into the fallback.
+  if (number === 0) return 0;
   if (!Number.isFinite(number) || number <= 0) return fallback;
   return Math.min(Math.max(MIN_TTL_MS, Math.trunc(number)), MAX_TTL_MS);
 }
@@ -372,6 +376,11 @@ export function createCard(options = {}) {
       latencyMs: shownAt !== null && Number.isFinite(shownAt) ? Math.max(0, at - shownAt) : null,
       ok: parsed.ok === true,
     };
+    // 0.13.1: mirror the answer state onto the card echo so /status readers do
+    // not have to join lastAnswer against lastCard.
+    if (lastCard && lastCard.pid === record.pid && 'answerState' in lastCard) {
+      lastCard.answerState = parsed.ok === true ? 'success' : 'failed';
+    }
     if (parsed.ok !== true) return;
     if (answerHideTimer) clearTimeout(answerHideTimer);
     const delay = Number.isFinite(answerHideDelayMs) && answerHideDelayMs >= 0 ? answerHideDelayMs : ANSWER_HIDE_DELAY_MS;
@@ -729,6 +738,24 @@ export function createCard(options = {}) {
   }
 
   /**
+   * 0.13.1: /status used to expose only process data about the last card - a
+   * reader could not tell WHAT was shown. This echo rides on every lastCard
+   * write so /status.card.lastCard answers "which card, what state".
+   */
+  function cardEcho(outbound) {
+    return {
+      kind: outbound?.kind ?? null,
+      titlePreview: typeof outbound?.title === 'string' ? outbound.title.slice(0, 40) : null,
+      interactiveActions:
+        outbound?.interactive && Array.isArray(outbound.interactive.actions)
+          ? outbound.interactive.actions.slice()
+          : null,
+      ttlMs: Number.isFinite(Number(outbound?.ttlMs)) ? Number(outbound.ttlMs) : null,
+      answerState: 'idle',
+    };
+  }
+
+  /**
    * Spawn (or replace) the card window. Synchronous: `ready` arrives later on
    * stdout and only updates diagnostics.
    *
@@ -761,7 +788,16 @@ export function createCard(options = {}) {
     // show is one pipe write instead of an Electron boot. `{ ok:false }` means
     // "not usable right now" (still loading, pipe gone, ...) and the cold path
     // below runs exactly as it did in 0.7.1.
-    const warm = resident.show(outbound);
+    let warm = resident.show(outbound);
+    // 0.13.1: an idle-exited resident used to stay dead until the next event
+    // fell to the cold path and paid the full Electron boot again (real
+    // machine: prewarm.mode='off' with coldSpawns climbing). One restart
+    // attempt - only when the resident actually died of idle - keeps that show
+    // warm without surprising any other failure mode.
+    if (!warm.ok && resident.status().lastExitReason === 'idle') {
+      const revived = resident.warm();
+      if (revived.ok) warm = resident.show(outbound);
+    }
     if (warm.ok) {
       lastCard = {
         spawnedAt,
@@ -771,6 +807,7 @@ export function createCard(options = {}) {
         pid: warm.pid ?? null,
         reason: null,
         mode: 'warm',
+        ...cardEcho(outbound),
         theme,
         themeSource: outbound.themeSource,
         anchorSource,
@@ -838,6 +875,7 @@ export function createCard(options = {}) {
       warmSkipped: warm.reason ?? null,
       // Diagnostics that answer "why did the card show up there / look like that"
       // without a debugger: see /status.card.lastCard.
+      ...cardEcho(outbound),
       theme,
       themeSource: outbound.themeSource,
       anchorSource,
@@ -899,6 +937,7 @@ export function createCard(options = {}) {
         pid: warm.pid ?? lastCard?.pid ?? null,
         reason: null,
         mode: 'warm',
+        ...cardEcho(outbound),
         theme,
         themeSource,
         anchorSource,

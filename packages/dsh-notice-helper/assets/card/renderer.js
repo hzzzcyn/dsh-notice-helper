@@ -38,7 +38,12 @@
   };
   const COMPLETION_KINDS = new Set(['complete', 'failed']);
   const DEFAULT_TTL_MS = 8000;
-  const MAX_TTL_MS = 60000;
+  // 0.13.1: the host may send ttlMs=0 = "never auto-hide" (approval cards the
+  // user wants to keep); the ceiling now matches the host's 30-minute max.
+  const MAX_TTL_MS = 1800000;
+  // 0.13.1: the "click to return to DSH" hint only makes sense for kinds where
+  // an answer is still pending; completion/other cards would lie.
+  const HINT_KINDS = new Set(['approval', 'plan-review', 'question']);
   // Mirrors constants.cjs (the sandboxed renderer cannot require it): the
   // anti-misclick dwell, the host ack timeout and the hover-expand dwell.
   const ANSWER_DELAY_MS = 700;
@@ -87,6 +92,11 @@
     answerState: 'idle', // idle | sending | success | failed
     delayed: true,
     actionsAllowed: false,
+    // 0.13.1 task item 8: apply() decides per kind whether the hint element
+    // shows the guide text or nothing; render() must not fight that decision
+    // (it used to force hidden=sending on every pass and kill the completion
+    // cards' hidden hint).
+    hintForcedHidden: false,
     expanded: false,
   };
 
@@ -122,8 +132,12 @@
     actionsEl.classList.toggle('is-result', state.answerState === 'success');
     if (state.answerState === 'success' && state.choiceVerb && RESULT_TEXT[state.choiceVerb]) {
       actionsEl.dataset.result = state.choiceVerb === 'reject' || state.choiceVerb === 'decline' ? 'reject' : 'approve';
+      // 0.13.1: the pill's label is attr(data-result-text) in card.css; 0.13.0
+      // only ever wrote data-result, so the green "✓ 已允许" pill stayed empty.
+      actionsEl.dataset.resultText = RESULT_TEXT[state.choiceVerb];
     } else {
       delete actionsEl.dataset.result;
+      delete actionsEl.dataset.resultText;
     }
     renderButtons();
   };
@@ -136,7 +150,7 @@
       answerStatusEl.hidden = !showStatus;
       if (showStatus) answerStatusEl.textContent = '应答失败，请回 DSH 处理';
     }
-    if (hintEl) hintEl.hidden = state.answerState === 'sending';
+    if (hintEl) hintEl.hidden = state.hintForcedHidden || state.answerState === 'sending';
   };
 
   const finishAnswer = (verb) => {
@@ -210,8 +224,10 @@
     // working when it starts to.
     const total = toCount(source.total, count);
     const items = Math.max(count, total);
-    const ttlRaw = toCount(source.ttlMs, DEFAULT_TTL_MS) || DEFAULT_TTL_MS;
-    const ttlMs = Math.min(MAX_TTL_MS, Math.max(1000, ttlRaw));
+    const ttlRaw = toCount(source.ttlMs, DEFAULT_TTL_MS);
+    // 0.13.1: ttlMs=0 means "never auto-hide" - keep it, don't fold it into the
+    // 8s default (the old `|| DEFAULT_TTL_MS` ate the 0).
+    const ttlMs = ttlRaw === 0 ? 0 : Math.min(MAX_TTL_MS, Math.max(1000, ttlRaw));
     const interactive =
       source.interactive && typeof source.interactive === 'object' && !Array.isArray(source.interactive)
         ? source.interactive
@@ -257,15 +273,36 @@
     labelEl.textContent =
       items > 1 && !COMPLETION_KINDS.has(kind) ? `共 ${items} 项待确认` : KIND_LABEL[kind];
 
+    // 0.13.1: the return-to-DSH hint is kind-specific. Pending kinds keep it;
+    // completion / other cards get "already recorded in DSH" instead of a
+    // misleading "click to answer" (real-machine feedback, task item 8).
+    if (hintEl) {
+      if (HINT_KINDS.has(kind)) {
+        hintEl.hidden = false;
+        hintEl.textContent = '点击回到 DSH 回答 →';
+        state.hintForcedHidden = false;
+      } else {
+        hintEl.hidden = true;
+        hintEl.textContent = '已在 DSH 记录';
+        state.hintForcedHidden = true;
+      }
+    }
+
     // A card that was fading out must come back fully visible.
     card.classList.remove('is-leaving');
 
     // CSS drives the ttl bar; restart it so the first frame already uses the real
-    // duration instead of the 8s fallback it was parsed with.
-    card.style.setProperty('--ttl-ms', `${ttlMs}ms`);
-    ttlEl.style.animation = 'none';
-    void ttlEl.offsetWidth;
-    ttlEl.style.animation = '';
+    // duration instead of the 8s fallback it was parsed with. 0.13.1: ttlMs=0 =
+    // never auto-hide - the bar stays at full width and must not animate.
+    if (ttlMs === 0) {
+      card.style.setProperty('--ttl-ms', '0ms');
+      ttlEl.style.animation = 'none';
+    } else {
+      card.style.setProperty('--ttl-ms', `${ttlMs}ms`);
+      ttlEl.style.animation = 'none';
+      void ttlEl.offsetWidth;
+      ttlEl.style.animation = '';
+    }
     if (ttlEl) {
       ttlEl.classList.remove('is-done-approve', 'is-done-reject');
     }

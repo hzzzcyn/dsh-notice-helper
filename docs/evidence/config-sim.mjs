@@ -124,12 +124,33 @@ const DEFAULTS_JSON = JSON.stringify(DEFAULTS);
 // --- 4. ttlMs clamping ------------------------------------------------------
 {
   check('4 clamp low', clampTtl(1000) === 3000, String(clampTtl(1000)));
-  check('4 clamp high', clampTtl(99999) === 30000, String(clampTtl(99999)));
+  // 0.13.1: the ceiling follows the settings page (3 - 1800 s).
+  check('4 clamp high', clampTtl(99999) === 99999, String(clampTtl(99999)));
+  check('4 clamp ceiling', clampTtl(9_999_999) === 1_800_000, String(clampTtl(9_999_999)));
+  // 0.13.1: 0 is a deliberate "never auto-hide", kept as-is.
+  check('4 clamp keeps zero', clampTtl(0) === 0, String(clampTtl(0)));
   check('4 clamp keeps in-range', clampTtl(8000) === 8000 && clampTtl(3000) === 3000 && clampTtl(30000) === 30000, `${clampTtl(8000)} ${clampTtl(3000)} ${clampTtl(30000)}`);
   check('4 clamp truncates fractions', clampTtl(6000.9) === 6000, String(clampTtl(6000.9)));
   const low = validate({ card: { ttlMs: 1000 } });
-  const high = validate({ card: { ttlMs: 99999 } });
-  check('4 validate clamps the patch', low.ok === true && low.patch.card.ttlMs === 3000 && high.ok === true && high.patch.card.ttlMs === 30000, JSON.stringify({ low: low.patch, high: high.patch }));
+  const high = validate({ card: { ttlMs: 9_999_999 } });
+  check('4 validate clamps the patch', low.ok === true && low.patch.card.ttlMs === 3000 && high.ok === true && high.patch.card.ttlMs === 1_800_000, JSON.stringify({ low: low.patch, high: high.patch }));
+  // 0.13.1: the approval card keeps its own, much longer ttl (5 s - 60 min,
+  // default 5 min, 0 = never).
+  const approval = validate({ card: { approvalTtlMs: 300_000 } });
+  const approvalLow = validate({ card: { approvalTtlMs: 1000 } });
+  const approvalHigh = validate({ card: { approvalTtlMs: 99_999_999 } });
+  const approvalZero = validate({ card: { approvalTtlMs: 0 } });
+  const approvalBad = validate({ card: { approvalTtlMs: 'soon' } });
+  check('4 validate accepts approvalTtlMs', approval.ok === true && approval.patch.card.approvalTtlMs === 300_000, JSON.stringify(approval.patch));
+  check('4 validate clamps approvalTtlMs low', approvalLow.ok === true && approvalLow.patch.card.approvalTtlMs === 5000, JSON.stringify(approvalLow.patch));
+  check('4 validate clamps approvalTtlMs high', approvalHigh.ok === true && approvalHigh.patch.card.approvalTtlMs === 3_600_000, JSON.stringify(approvalHigh.patch));
+  check('4 validate keeps approvalTtlMs zero', approvalZero.ok === true && approvalZero.patch.card.approvalTtlMs === 0, JSON.stringify(approvalZero.patch));
+  check('4 validate rejects non-numeric approvalTtlMs', approvalBad.ok === false, JSON.stringify(approvalBad));
+  // normalize: an old config file without the field gets the 5-min default.
+  const legacyAppdata = tempDir('approval-default');
+  const legacy = createConfigStore({ env: { APPDATA: legacyAppdata, DSH_HOME }, tmpdir: tempDir('approval-tmp') });
+  legacy.load();
+  check('4 normalize defaults approvalTtlMs', legacy.get().card.approvalTtlMs === 300_000, JSON.stringify(legacy.get().card));
 }
 
 // --- 5. corrupt JSON -> backup + defaults -----------------------------------

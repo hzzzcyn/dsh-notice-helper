@@ -60,6 +60,66 @@ function intersects(a, b) {
 }
 
 /**
+ * 0.13.1: overlap area between two rectangles (0 when they do not intersect).
+ * Used by pickDisplayIndex: the monitor sharing the most anchor pixels wins.
+ */
+function overlapArea(a, b) {
+  if (!intersects(a, b)) return 0;
+  const width = Math.min(finite(a.x, 0) + finite(a.width, 0), finite(b.x, 0) + finite(b.width, 0)) - Math.max(finite(a.x, 0), finite(b.x, 0));
+  const height = Math.min(finite(a.y, 0) + finite(a.height, 0), finite(b.y, 0) + finite(b.height, 0)) - Math.max(finite(a.y, 0), finite(b.y, 0));
+  return Math.max(0, width) * Math.max(0, height);
+}
+
+/**
+ * 0.13.1: which display owns this anchor?
+ *
+ * `screen.getDisplayMatching` uses the rectangle *centre*, which mis-picks on
+ * mixed-resolution multi-monitor desktops (0.13.0 real-machine bug: an anchor
+ * on the secondary monitor chose DISPLAY2's work area, then Electron placed
+ * the card on the primary). Containment - the display sharing the most anchor
+ * pixels - cannot make that mistake, and DPI/offset quirks in Electron's
+ * display metrics only shrink the overlap instead of moving the winner.
+ *
+ * Pure: unit-tested in card-sim (primary 1280x800 + secondary 1920x1080@x1920,
+ * negative coords, DPI-mixed rows).
+ *
+ * @param {{x: number, y: number, width: number, height: number}} anchorRect
+ * @param {Array<{bounds?: object, workArea?: object}> | null} displays
+ *   Electron display objects (bounds preferred) or plain rectangles.
+ * @returns {number} index of the best display; -1 when none touches it
+ */
+function pickDisplayIndex(anchorRect, displays = []) {
+  if (!anchorRect || typeof anchorRect !== 'object') return -1;
+  const list = (Array.isArray(displays) ? displays : []).filter(Boolean);
+  let best = -1;
+  let bestArea = 0;
+  for (let index = 0; index < list.length; index += 1) {
+    const display = list[index];
+    // bounds is the physical screen rect; workArea shrinks by the taskbar and
+    // can miss an anchor that sits on the taskbar strip. Prefer bounds.
+    const rect = display.bounds ?? display.workArea;
+    if (!rect) continue;
+    const area = overlapArea(anchorRect, rect);
+    if (area > bestArea) {
+      best = index;
+      bestArea = area;
+    }
+  }
+  return best;
+}
+
+/**
+ * 0.13.1: work area of the display owning `anchorRect` (see pickDisplayIndex),
+ * or null when no display touches it - the caller falls back to the primary.
+ */
+function pickDisplayWorkArea(anchorRect, displays = []) {
+  const index = pickDisplayIndex(anchorRect, displays);
+  if (index < 0) return null;
+  const display = displays[index];
+  return display.workArea ?? display.bounds ?? null;
+}
+
+/**
  * Is `rect` usable as the card's anchor?
  *
  * Rejects the two real-machine failure modes (docs/DECISIONS.md D14):
@@ -89,4 +149,4 @@ function checkAnchor(rect, screens = []) {
   return { ok: true, reason: null };
 }
 
-module.exports = { placeCard, checkAnchor, intersects, MIN_ANCHOR_SIZE };
+module.exports = { placeCard, checkAnchor, intersects, pickDisplayIndex, pickDisplayWorkArea, MIN_ANCHOR_SIZE };

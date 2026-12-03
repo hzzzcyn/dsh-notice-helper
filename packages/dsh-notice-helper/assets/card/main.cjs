@@ -5,7 +5,7 @@
  *
  * Spawned by the host half (lib/card.js) with the payload as one base64url
  * argument (`--payload-b64`). The payload never travels on stdin: an Electron
- * main process on Windows does not receive a piped stdin, and dsh-pet hits the
+ * main process on Windows does not receive a piped stdin (the same pitfall any
  * same limitation. stdout, in the other direction, does work, so this process
  * talks back over stdout (`ready` / `click` / `close` / `error`) and lets the
  * host decide what a click means (bring DSH to the front, then kill us).
@@ -44,7 +44,7 @@ const {
   HOVER_LEAVE_GRACE_MS,
   NARROW_WORKAREA_WIDTH,
 } = require('./constants.cjs');
-const { checkAnchor, placeCard } = require('./geometry.cjs');
+const { checkAnchor, pickDisplayIndex, placeCard } = require('./geometry.cjs');
 
 /** Kinds the design contract marks answerable (taller window, button row). */
 const ANSWERABLE_KINDS = new Set(['approval', 'plan-review']);
@@ -70,8 +70,11 @@ function sizeForWorkArea(workArea) {
 
 const INDEX_HTML = path.join(__dirname, 'index.html');
 const PRELOAD = path.join(__dirname, 'preload.cjs');
-const MAX_TTL_MS = 60_000;
+/** 0.13.1: the ceiling follows the host's new 30-minute maximum. */
+const MAX_TTL_MS = 1_800_000;
 const STDIN_TIMEOUT_MS = 5_000;
+/** 0.13.1: ttlMs=0 = "never auto-hide"; anything else clamps to [1000, MAX]. */
+const MIN_TTL_MS = 1_000;
 /** argv marker for standby mode (resident card) and its pipe name. */
 const PREWARM_FLAG = '--prewarm';
 const PIPE_NAME_FLAG = '--pipe-name';
@@ -369,6 +372,8 @@ let pipeSocket = null;
 let pipeConnectedAt = null;
 let pipeLastReceiveAt = null;
 let currentTheme = 'system';
+/** 0.13.1: currentTheme='system' resolved through nativeTheme.shouldUseDarkColors. */
+let resolvedSystemTheme = 'dark';
 let standby = PREWARM.enabled;
 /** Bumped on every show, so a hide animation cannot hide a newer card. */
 let showSeq = 0;
@@ -474,8 +479,11 @@ function readPayload() {
 
 function normalizeTtl(value) {
   const number = Number(value);
+  // 0.13.1: 0 is a deliberate "never auto-hide" (approval cards), not garbage -
+  // keep it instead of folding it into the 8s default.
+  if (number === 0) return 0;
   if (!Number.isFinite(number) || number <= 0) return DEFAULT_TTL_MS;
-  return Math.min(Math.max(1000, Math.trunc(number)), MAX_TTL_MS);
+  return Math.min(Math.max(MIN_TTL_MS, Math.trunc(number)), MAX_TTL_MS);
 }
 
 function normalizeRect(value) {
@@ -516,16 +524,11 @@ function primaryWorkArea() {
 }
 
 /**
- * Work area the card should sit in.
- *
  * A minimized window answers GetWindowRect with a sentinel rectangle that is on
- * no monitor; `getDisplayMatching` then picks whichever display is nearest to
- * that absurd coordinate - the primary one - which is exactly how 0.6.0 put the
- * card on the wrong screen. The host half now filters that out (lib/presenter.js
- * windowBounds), and this is the last stop before placement, so the same rule is
- * applied again with the shared `checkAnchor`: an anchor that is too small or
- * touches no display is dropped, logged as `anchor-offscreen`, and the card
- * falls back to the primary display instead of guessing.
+ * no monitor, and an anchor that touches no display falls back to the primary
+ * (logged as `anchor-offscreen`); the display itself is picked by containment
+ * (see placementFor), so a mixed-resolution desktop can no longer send the card
+ * to the wrong screen.
  */
 function workAreaFor(anchorRect) {
   return placementFor(anchorRect).workArea;
@@ -536,6 +539,12 @@ function workAreaFor(anchorRect) {
  * did the card actually land on". The host cannot see Electron's display list
  * (it runs under ELECTRON_RUN_AS_NODE), so this is the only honest source for
  * /status: a card on the wrong monitor must name the monitor it used.
+ *
+ * 0.13.1: the display itself is chosen by 0.13.1's containment rule
+ * (pickDisplayIndex - the display sharing the most anchor pixels), not by
+ * `screen.getDisplayMatching`: its centre-based pick put an anchor on the
+ * secondary monitor onto the primary (real-machine 0.13.0 bug). checkAnchor
+ * still gates the anchor first, unchanged.
  */
 function placementFor(anchorRect) {
   let workArea = null;
@@ -547,11 +556,15 @@ function placementFor(anchorRect) {
       logError('anchor-offscreen', verdict.reason || 'rejected');
     } else {
       try {
-        const display = screen.getDisplayMatching(anchorRect);
+        const displays = screen.getAllDisplays();
+        const list = Array.isArray(displays) ? displays : [];
+        const index = pickDisplayIndex(anchorRect, list);
+        const display = index >= 0 ? list[index] : null;
         workArea = display?.workArea ?? null;
         anchor = workArea ? 'ok' : 'fallback';
+        if (index < 0) logError('display-pick', 'no display overlaps the anchor');
       } catch (err) {
-        logError('getDisplayMatching', err);
+        logError('display-pick', err);
       }
     }
   }
@@ -561,19 +574,13 @@ function placementFor(anchorRect) {
   let displayIndex = null;
   let displayCount = null;
   try {
+    // Reuse the display list the pick above already fetched when it can: one
+    // getAllDisplays() per placement is enough.
     const displays = screen.getAllDisplays();
     const list = Array.isArray(displays) ? displays : [];
     displayCount = list.length;
-    const match = list.find((display) => {
-      const bounds = display?.workArea ?? display?.bounds;
-      return (
-        bounds &&
-        bounds.x === workArea.x &&
-        bounds.y === workArea.y &&
-        bounds.width === workArea.width &&
-        bounds.height === workArea.height
-      );
-    });
+    const pickIndex = anchorRect ? pickDisplayIndex(anchorRect, list) : -1;
+    const match = pickIndex >= 0 ? list[pickIndex] : null;
     const chosen = match ?? screen.getPrimaryDisplay();
     displayId = Number.isFinite(Number(chosen?.id)) ? Number(chosen.id) : null;
     const index = list.findIndex((display) => display === chosen || (chosen?.id != null && display?.id === chosen.id));
@@ -608,9 +615,34 @@ function writePlaced(placement) {
  * `nativeTheme.themeSource` remains as the `theme=system` fallback (the media
  * query in card.css still exists for that case) and to keep Electron's own
  * widgets consistent.
+ *
+ * 0.13.1: the media query is not a working fallback inside this sandboxed,
+ * transparent, showInactive window - the 0.13.0 real machine rendered white
+ * cards on a dark desktop. `theme=system` is now resolved here through
+ * `nativeTheme.shouldUseDarkColors` and travels to the renderer as a concrete
+ * `data-theme`, and `nativeTheme.on('updated')` re-resolves and pushes a fresh
+ * payload so an already-visible card follows the OS switch live.
  */
-function applyTheme(value) {
+function systemDark() {
+  try {
+    return nativeTheme?.shouldUseDarkColors === true ? 'dark' : 'light';
+  } catch {
+    return resolvedSystemTheme;
+  }
+}
+
+function resolveTheme(value) {
   const theme = value === 'dark' || value === 'light' || value === 'system' ? value : 'system';
+  if (theme === 'system') resolvedSystemTheme = systemDark();
+  return theme;
+}
+
+function effectiveTheme() {
+  return currentTheme === 'system' ? resolvedSystemTheme : currentTheme;
+}
+
+function applyTheme(value) {
+  const theme = resolveTheme(value);
   currentTheme = theme;
   try {
     nativeTheme.themeSource = theme;
@@ -618,6 +650,27 @@ function applyTheme(value) {
     logError(`nativeTheme(${theme})`, err);
   }
   return theme;
+}
+
+/**
+ * 0.13.1: the OS theme flipped while a card is on screen. Only the resident
+ * window is long-lived, so only it needs the push; cold cards die with their
+ * own (already resolved) theme. The payload is rebuilt so the renderer runs
+ * its normal apply() path - no new IPC channel, no preload change.
+ */
+function watchSystemTheme() {
+  if (typeof nativeTheme?.on !== 'function') return;
+  try {
+    nativeTheme.on('updated', () => {
+      if (currentTheme !== 'system') return;
+      resolvedSystemTheme = systemDark();
+      if (revealed && mainWindow && !mainWindow.isDestroyed()) {
+        sendPayload(rendererPayload(payload, resolvedSystemTheme));
+      }
+    });
+  } catch (err) {
+    logError('nativeTheme(updated)', err);
+  }
 }
 
 function clearHideTimer() {
@@ -634,7 +687,41 @@ function clearHideTimer() {
 
 function scheduleClose(delayMs) {
   clearHideTimer();
+  // 0.13.1: ttlMs=0 means the card never auto-hides (approval cards); only an
+  // explicit answer / click / clear / replacement closes it.
+  if (delayMs === 0) return;
   hideTimer = setTimeout(() => closeCard('ttl'), Math.max(0, delayMs));
+}
+
+/**
+ * 0.13.1: the stdin JSON-line channel - a cold host may stream several payloads
+ * over one process, and previously only the FIRST line (readPayload) was ever
+ * consumed, so follow-up events were silently dropped. Every line now reuses
+ * the warm-show pipeline; an empty/invalid line is ignored.
+ */
+function startStdinReader() {
+  let buffer = '';
+  try {
+    process.stdin.setEncoding('utf8');
+    process.stdin.on('data', (chunk) => {
+      buffer += chunk;
+      let newline = buffer.indexOf('\n');
+      while (newline !== -1) {
+        const line = buffer.slice(0, newline).trim();
+        buffer = buffer.slice(newline + 1);
+        if (line) {
+          const parsed = parsePayload(line);
+          if (parsed) showWarm(parsed);
+        }
+        newline = buffer.indexOf('\n');
+      }
+    });
+    process.stdin.on('error', (err) => {
+      logError('stdin-reader', err);
+    });
+  } catch (err) {
+    logError('stdin-reader', err);
+  }
 }
 
 /**
@@ -843,7 +930,9 @@ function showWarm(message) {
   clearHideTimer();
   closing = false;
 
-  const sent = sendPayload(rendererPayload(payload, theme));
+  // 0.13.1: the renderer gets the RESOLVED theme (system -> dark/light), not
+  // 'system' - the media-query fallback is unreliable in this window shape.
+  const sent = sendPayload(rendererPayload(payload, effectiveTheme()));
 
   revealed = false;
   mark('warmShowCallMs');
@@ -1052,7 +1141,7 @@ function buildWindow() {
     // loaded (local <link>, already applied when renderer.js ran) but whose
     // first paint may land one frame later. A styled-but-empty frame beats a
     // 1.4 s wait, and `did-finish-load` below still reveals when this fails.
-    sendPayload(rendererPayload(payload, currentTheme));
+    sendPayload(rendererPayload(payload, effectiveTheme()));
     Promise.resolve(win.webContents.executeJavaScript(RAF_TWO_FRAMES, true))
       .then(() => {
         mark('paintDoneMs');
@@ -1097,7 +1186,8 @@ function buildWindow() {
     // The TTL bar is CSS: the renderer sets --ttl-ms from this value.
     ttlMs: String(ttlMs),
     // Deterministic theme, same attribute the warm path writes over IPC.
-    theme: currentTheme,
+    // 0.13.1: 'system' is resolved to a concrete value for the same reason.
+    theme: effectiveTheme(),
     // 0.13.0 interactive passthrough (cold path): JSON-encoded, the renderer
     // parses it back. `null` = guide/pure-notification card.
     interactive: JSON.stringify(payload?.interactive ?? null),
@@ -1190,6 +1280,7 @@ app.whenReady().then(async () => {
     }
     ttlMs = normalizeTtl(payload?.ttlMs);
     applyTheme(payload?.theme ?? 'system');
+    watchSystemTheme();
     mark('themeMs');
     buildWindow();
     return;
@@ -1207,7 +1298,11 @@ app.whenReady().then(async () => {
   // Before buildWindow: the window's preferred-color-scheme is fixed when it is
   // created, so setting the theme after the fact would leave one wrong frame.
   applyTheme(payload.theme);
+  watchSystemTheme();
   mark('themeMs');
+  // 0.13.1: keep consuming stdin JSON lines after the first payload - a host
+  // may stream follow-up events into the same process instead of respawning.
+  startStdinReader();
   buildWindow();
 }).catch((err) => {
   logError('whenReady', err);

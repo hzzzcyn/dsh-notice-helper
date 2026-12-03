@@ -33,7 +33,7 @@ import { fileURLToPath } from 'node:url';
 import { createPresenter } from './presenter.js';
 import { buildInteractiveField, createCard } from './card.js';
 import { createElectronBootstrap } from './bootstrap.js';
-import { createConfigStore, DEFAULTS, SCENARIOS, scenarioForKind, validateSound } from './config.js';
+import { createConfigStore, DEFAULTS, SCENARIOS, scenarioForKind, validateSound, clampApprovalTtl, APPROVAL_TTL_DEFAULT_MS } from './config.js';
 import { addCustom, listBuiltins, listCustom, removeCustom } from './sounds.js';
 import { checkRequestTrust } from './request-trust.js';
 
@@ -169,6 +169,14 @@ function effectiveSettings(config, env = process.env) {
     sound: { value: config.enabled.sound === true, source: 'config' },
     card: { value: envCard === null ? config.enabled.card === true : envCard, source: envCard === null ? 'config' : 'env' },
     ttlMs: { value: envTtl === null ? config.card.ttlMs : envTtl, source: envTtl === null ? 'config' : 'env' },
+    // 0.13.1: approval / plan-review cards keep the screen much longer than
+    // plain notifications. Tolerant read: an older config file without the
+    // field gets the 5-minute default, and only 0 has the special "never"
+    // meaning (approvalTtlMinMs covers everything else).
+    approvalTtlMs: {
+      value: clampApprovalTtl(config.card.approvalTtlMs ?? APPROVAL_TTL_DEFAULT_MS),
+      source: 'config',
+    },
     suppressWhenFocused: {
       value: envSuppress === null ? config.card.suppressWhenFocused === true : envSuppress,
       source: envSuppress === null ? 'config' : 'env',
@@ -746,12 +754,20 @@ function install(ctx) {
         warmShows: 0,
         coldSpawns: 0,
         lastError: null,
+        lastExitReason: null,
       },
     };
     try {
       cardStatus = card.status();
     } catch (err) {
       cardStatus.electronError = presenter.noteError('cardStatus', err);
+    }
+    // 0.13.1: an idle-exited resident must not look like a mystery. The prewarm
+    // controller records why the previous process is gone ('idle' | 'exited' |
+    // 'disabled' | ...); surface it one level up so /status answers "why was
+    // my card cold?" without reading prewarm internals.
+    if (cardStatus?.prewarm && typeof cardStatus.prewarm === 'object') {
+      cardStatus.prewarm.lastExitReason = cardStatus.prewarm.lastExitReason ?? null;
     }
 
     // 0.11.0 D2: once the card process reports where it actually landed, backfill
@@ -929,7 +945,13 @@ function install(ctx) {
       hwnd: target?.hwnd ?? null,
       anchorRect,
       anchorSource,
-      ttlMs: current.ttlMs.value,
+      // 0.13.1: approval / plan-review cards outlive plain notifications - an
+      // approval you did not answer within 8 s must not vanish. Everything
+      // else keeps card.ttlMs.
+      ttlMs:
+        payload.kind === 'approval' || payload.kind === 'plan-review'
+          ? current.approvalTtlMs.value
+          : current.ttlMs.value,
       theme: cardTheme,
       themeSource: payload.themeSource ?? null,
       ...(interactive ? { interactive } : {}),

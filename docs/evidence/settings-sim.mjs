@@ -427,14 +427,23 @@ check(
 );
 
 // --- 2. clampTtlInput ------------------------------------------------------
+// 0.13.1: the settings page offers 3-1800 s (0 = never auto-hide); the
+// approval card keeps its own, much longer clamp.
 check('clampTtlInput: 1000 -> 3000', test.clampTtlInput(1000) === 3000, String(test.clampTtlInput(1000)));
-check('clampTtlInput: 40000 -> 30000', test.clampTtlInput(40000) === 30000, String(test.clampTtlInput(40000)));
+check('clampTtlInput: 40000 stays (new ceiling 1800s)', test.clampTtlInput(40000) === 40000, String(test.clampTtlInput(40000)));
 check('clampTtlInput: 8499 -> 8000', test.clampTtlInput(8499) === 8000, String(test.clampTtlInput(8499)));
 check("clampTtlInput: 'abc' -> 8000", test.clampTtlInput('abc') === 8000, String(test.clampTtlInput('abc')));
 check("clampTtlInput: '' -> 8000", test.clampTtlInput('') === 8000, String(test.clampTtlInput('')));
 check('clampTtlInput: 3000 stays 3000', test.clampTtlInput(3000) === 3000, String(test.clampTtlInput(3000)));
 check('clampTtlInput: 30000 stays 30000', test.clampTtlInput(30000) === 30000, String(test.clampTtlInput(30000)));
 check("clampTtlInput: '9500' string works", test.clampTtlInput('9500') === 9500, String(test.clampTtlInput('9500')));
+check('clampTtlInput: 0 passes through (never auto-hide)', test.clampTtlInput(0) === 0, String(test.clampTtlInput(0)));
+check('clampTtlInput: ceiling 1_800_000', test.clampTtlInput(9_999_999) === 1_800_000, String(test.clampTtlInput(9_999_999)));
+check('clampApprovalTtlInput: default 300000', test.clampApprovalTtlInput(undefined) === 300000, String(test.clampApprovalTtlInput(undefined)));
+check('clampApprovalTtlInput: 0 = never', test.clampApprovalTtlInput(0) === 0, String(test.clampApprovalTtlInput(0)));
+check('clampApprovalTtlInput: low 1000 -> 5000', test.clampApprovalTtlInput(1000) === 5000, String(test.clampApprovalTtlInput(1000)));
+check('clampApprovalTtlInput: high -> 3_600_000', test.clampApprovalTtlInput(99_999_999) === 3_600_000, String(test.clampApprovalTtlInput(99_999_999)));
+check('clampApprovalTtlInput: in-range stays', test.clampApprovalTtlInput(600000) === 600000, String(test.clampApprovalTtlInput(600000)));
 
 // --- 3. soundOptions -------------------------------------------------------
 const catalog = [
@@ -935,8 +944,10 @@ check('knob keeps its boxShadow', typeof swapped.knobOn?.boxShadow === 'string'
     'currentColor only');
   check('0.13.0 M3: closed group line has the 6px dot',
     ui.offDot?.width === '6px' && ui.offDot?.height === '6px', JSON.stringify(ui.offDot));
-  check('0.13.0 M3: sound rows use the fixed 72px label column',
-    ui.soundRowText?.width === '72px' && ui.soundRowText?.flex === '0 0 72px',
+  // 0.13.1 item 10: the label column grew (min-width 200 + flex) so the hint
+  // wraps inside the row instead of a three-line strip beside a wide gap.
+  check('0.13.1: sound rows give the label+hint column room',
+    ui.soundRowText?.minWidth === '200px' && ui.soundRowText?.flex === '1 1 auto',
     JSON.stringify(ui.soundRowText));
   check('0.13.0 M3: 我的音频 subsection has the divider', code.includes('UI.subTitleDivided'),
     'subTitleDivided used');
@@ -958,10 +969,14 @@ check('knob keeps its boxShadow', typeof swapped.knobOn?.boxShadow === 'string'
     JSON.stringify({ ok: ui.noticePillOk?.background, err: ui.noticePillErr?.background }));
   check('0.13.0 S1: success notice auto-fades after 2.4s',
     /2400/.test(code) && /noticeTimerRef/.test(code), 'timer');
-  // S2: TTL ticks + active value.
-  check('0.13.0 S2: tick row labels 3s/8s（默认）/15s/30s',
-    code.includes("'3s'") && code.includes("'8s（默认）'") && code.includes("'15s'") && code.includes("'30s'"),
-    'tick labels');
+  // 0.13.1 item 9: the slider + tick row is gone; two number inputs (seconds)
+  // carry the TTL, 0 = never auto-hide.
+  check('0.13.1: TTL slider and tick row are gone',
+    !code.includes("'8s（默认）'") && !/type: 'range'/.test(code),
+    'slider/ticks removed');
+  check('0.13.1: number inputs carry both TTL rows',
+    /卡片停留时间（秒）/.test(code) && /授权卡停留时间（秒）/.test(code) && (code.match(/type: 'number'/g) || []).length >= 1 && (code.match(/ttlNumberRow\(/g) || []).length >= 3,
+    'two number rows via one helper');
   check('0.13.0 S2: dragging value uses accent colour',
     ui.valueActive?.color === colours.accent && ui.valueActive?.fontWeight === 600,
     JSON.stringify(ui.valueActive));
@@ -984,6 +999,65 @@ check('knob keeps its boxShadow', typeof swapped.knobOn?.boxShadow === 'string'
   check('0.13.0 S4: probe verdict uses 6px status dot',
     ui.statusDot?.width === '6px' && /statusDot/.test(code) && /'可写'/.test(code) && /'不可写'/.test(code),
     'status dot');
+}
+
+// --- 8a-2. 0.13.1 follow-up: per-row highlight, forever toggle, ready button
+{
+  // (1) The debounce timer must be keyed BY FIELD, and the row highlight must
+  // read only its own slot - editing ttlMs must not light up the approval row.
+  check('0.13.1 follow-up: debounce timers are keyed per field',
+    /ttlTimerRef\.current = pending;/.test(code) && /pending\[field\]\s*=\s*setTimeout/.test(code),
+    'timer bucketed by field');
+  check('0.13.1 follow-up: row highlight reads its own field slot only',
+    /dragging = !!\(pending && pending\[field\]\)/.test(code) && !/ttlTimerRef\.current !== null/.test(code),
+    'dragging is per-field');
+  // Editing one row must not cancel the other row's pending submit (the old
+  // clearTimeout killed the shared timer -> the first edit was silently lost).
+  check('0.13.1 follow-up: clearing one field keeps the other field timer alive',
+    /if \(pending\[field\]\) clearTimeout\(pending\[field\]\);/.test(code),
+    'clearTimeout scoped to field');
+  // (2) The approval row clamps through its own range (up to 3600 s), not the
+  // shared 1800 s clamp.
+  check('0.13.1 follow-up: approvalTtlMs clamps through clampApprovalTtlInput inside changeTtlField',
+    /field === 'approvalTtlMs'\s*\?\s*clampApprovalTtlInput/.test(code),
+    'per-field clamp');
+  // (2b) Every TTL row carries a 永久停留 switch wired through changeTtlField:
+  // ON stores 0, OFF restores the default; the input goes disabled while ON.
+  check('0.13.1 follow-up: both TTL rows carry a 永久停留 toggle driving 0/default',
+    /ttlNumberRow\('ttlMs-row', '卡片停留时间（秒）', '[^']*', ttl, changeTtl, 'ttlMs', TTL_DEFAULT\)/.test(code)
+      && /ttlNumberRow\('approvalTtlMs-row', '授权卡停留时间（秒）', '[^']*', approvalTtl, changeApprovalTtl, 'approvalTtlMs', APPROVAL_TTL_DEFAULT\)/.test(code)
+      && /onChange\(forever \? null : '0'\)/.test(code),
+    'toggle writes 0 / restores default');
+  check('0.13.1 follow-up: forever mode disables the number input and shows 永久',
+    /disabled: forever,/.test(code) && /placeholder: forever \? '—' : null,/.test(code)
+      && /forever \? '永久' : seconds \+ ' 秒'/.test(code),
+    'disabled input + 永久 label');
+  check('0.13.1 follow-up: the switch is the real Switch component with aria',
+    /h\(Switch, \{/.test(code) && /checked: forever,/.test(code) && /永久停留开关/.test(code),
+    'Switch + aria-label');
+  // The number input max must match the field's real ceiling (the old code
+  // compared against a key that carries a '-row' suffix, so it always fell to
+  // 3600).
+  check('0.13.1 follow-up: number input max derives from the field, not the row key',
+    /maxSeconds = Math\.round\(\(field === 'approvalTtlMs' \? APPROVAL_TTL_MAX : TTL_MAX\) \/ 1000\)/.test(code),
+    'max from field constants');
+  // (3) The bootstrap button: ready renders NO button at all (the status line
+  // already says 就绪; any download-flavored button - live or disabled
+  // placeholder - reads as "something is happening" when nothing is).
+  // Busy keeps the disabled 后台进行中… placeholder; failed/idle/disabled keep
+  // 立即下载.
+  check('0.13.1 follow-up: ready state renders no button element',
+    /: snapshot\.state === 'ready'\s*\?\s*null\s*: h\('button'/.test(code)
+      && !/snapshot\.state === 'ready'[\s\S]{0,80}'立即下载'/.test(code)
+      && !/snapshot\.state === 'ready'[\s\S]{0,80}'后台进行中…'/.test(code),
+    'ready -> null (no button)');
+  check('0.13.1 follow-up: busy keeps the disabled 后台进行中… placeholder',
+    /running\s*\n\s*\?\s*h\('button', \{[\s\S]{0,220}disabled: true,[\s\S]{0,80}\}, '后台进行中…'\)/.test(code),
+    'busy -> disabled placeholder');
+  check('0.13.1 follow-up: the fetch branch is only 立即下载',
+    /onClick: retryBootstrap,\s*\}, '立即下载'\)\)\)/.test(code)
+      && !/view\.failed \|\| snapshot\.state === 'disabled' \|\| snapshot\.state === 'idle'/.test(code),
+    'fetch branch simplified to 立即下载 only');
 }
 
 // --- 8b. 0.10.0 independent success sound row ------------------------------

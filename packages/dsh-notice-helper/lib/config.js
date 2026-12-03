@@ -28,7 +28,12 @@ export const SCHEMA_VERSION = 1;
 export const SCENARIOS = Object.freeze(['approval', 'question', 'error', 'success']);
 export const DEFAULT_TTL_MS = 8000;
 export const TTL_MIN_MS = 3000;
-export const TTL_MAX_MS = 30000;
+/** 0.13.1: the settings page offers 3 s - 1800 s; 0 means "never auto-hide". */
+export const TTL_MAX_MS = 1_800_000;
+/** 0.13.1: approval / plan-review cards keep their own, much longer ttl. */
+export const APPROVAL_TTL_DEFAULT_MS = 300_000;
+export const APPROVAL_TTL_MIN_MS = 5000;
+export const APPROVAL_TTL_MAX_MS = 3_600_000;
 /** User override for the card theme; `follow` keeps the page-half probe. */
 export const CARD_THEMES = Object.freeze(['follow', 'dark', 'light']);
 
@@ -48,9 +53,18 @@ export const DEFAULTS = Object.freeze({
   // `theme` defaults to follow: the card keeps tracking the DSH theme probe;
   // 'dark'/'light' are the deliberate user overrides.
   // 0.12.0 `bootstrapDownload` defaults to true: when no electron.exe exists,
-  // the plugin fetches its own copy (same path dsh-pet uses). Off restores the
+  // the plugin fetches its own copy to ~/.dsh/electron. Off restores the
   // 0.11.0 behaviour: no download, diagnostics only.
-  card: Object.freeze({ ttlMs: DEFAULT_TTL_MS, suppressWhenFocused: true, prewarm: true, theme: 'follow', bootstrapDownload: true }),
+  // 0.13.1 `approvalTtlMs` defaults to 5 min: an approval you did not answer in
+  // 8 s is one you want to find again, not one that vanished. 0 = never hides.
+  card: Object.freeze({
+    ttlMs: DEFAULT_TTL_MS,
+    approvalTtlMs: APPROVAL_TTL_DEFAULT_MS,
+    suppressWhenFocused: true,
+    prewarm: true,
+    theme: 'follow',
+    bootstrapDownload: true,
+  }),
 });
 
 /**
@@ -87,7 +101,16 @@ function clone(value) {
 
 export function clampTtl(value, fallback = DEFAULT_TTL_MS) {
   if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  // 0.13.1: 0 = "never auto-hide" is a legal stored value, not a mistake.
+  if (value === 0) return 0;
   return Math.min(TTL_MAX_MS, Math.max(TTL_MIN_MS, Math.trunc(value)));
+}
+
+/** 0.13.1: separate clamp for card.approvalTtlMs (5 s - 60 min, 0 = never). */
+export function clampApprovalTtl(value, fallback = APPROVAL_TTL_DEFAULT_MS) {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return fallback;
+  if (value === 0) return 0;
+  return Math.min(APPROVAL_TTL_MAX_MS, Math.max(APPROVAL_TTL_MIN_MS, Math.trunc(value)));
 }
 
 function hasOwn(object, key) {
@@ -158,7 +181,7 @@ export function validate(patch, { customIds = [] } = {}) {
     if (!isPlainObject(patch.card)) return { ok: false, detail: 'card must be an object' };
     const card = {};
     for (const key of Object.keys(patch.card)) {
-      if (key !== 'ttlMs' && key !== 'suppressWhenFocused' && key !== 'prewarm' && key !== 'theme' && key !== 'bootstrapDownload') {
+      if (key !== 'ttlMs' && key !== 'approvalTtlMs' && key !== 'suppressWhenFocused' && key !== 'prewarm' && key !== 'theme' && key !== 'bootstrapDownload') {
         return { ok: false, detail: `unknown field: card.${key}` };
       }
       if (key === 'ttlMs') {
@@ -166,6 +189,11 @@ export function validate(patch, { customIds = [] } = {}) {
           return { ok: false, detail: 'card.ttlMs must be a number' };
         }
         card.ttlMs = clampTtl(patch.card.ttlMs);
+      } else if (key === 'approvalTtlMs') {
+        if (typeof patch.card.approvalTtlMs !== 'number' || !Number.isFinite(patch.card.approvalTtlMs)) {
+          return { ok: false, detail: 'card.approvalTtlMs must be a number' };
+        }
+        card.approvalTtlMs = clampApprovalTtl(patch.card.approvalTtlMs);
       } else if (key === 'theme') {
         if (typeof patch.card.theme !== 'string' || !CARD_THEMES.includes(patch.card.theme)) {
           return { ok: false, detail: `card.theme must be one of ${CARD_THEMES.join('/')}` };
@@ -241,6 +269,16 @@ function normalize(raw, { customIds = [], hasCustoms = false } = {}) {
           config.card.ttlMs = clamped;
         } else {
           notes.push('card.ttlMs is not a number; default kept');
+        }
+      }
+      // 0.13.1: approval cards keep their own ttl (5 min default, 0 = never).
+      if (hasOwn(raw.card, 'approvalTtlMs')) {
+        if (typeof raw.card.approvalTtlMs === 'number' && Number.isFinite(raw.card.approvalTtlMs)) {
+          const clamped = clampApprovalTtl(raw.card.approvalTtlMs);
+          if (clamped !== Math.trunc(raw.card.approvalTtlMs)) notes.push(`card.approvalTtlMs clamped to ${clamped}`);
+          config.card.approvalTtlMs = clamped;
+        } else {
+          notes.push('card.approvalTtlMs is not a number; default kept');
         }
       }
       if (hasOwn(raw.card, 'suppressWhenFocused')) {

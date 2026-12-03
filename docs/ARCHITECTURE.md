@@ -14,7 +14,7 @@
 | 表现层 | `lib/presenter.js` | 同上（懒加载 `electron`，再退 koffi → `user32.dll`） | 任务栏闪烁、提示音、前台窗口查询、点击回前台 | 退化为浏览器 `Notification` |
 | 卡片层 | `lib/card.js` + `assets/card/*` | 宿主 spawn 出的独立 `electron.exe` 子进程 | 右下角置顶通知卡：8s 自动收、悬停暂停、点击回 DSH | 不弹卡片，闪窗 + 声音照常 |
 
-四层都在插件包内，**不开监听端口、不写 `%APPDATA%`、不碰托盘**。卡片用的 `electron.exe` 本机没有时，`lib/bootstrap.js`（0.12.0）可自举下载一份到 `~/.dsh/electron/electron.exe`（npmmirror 镜像 + SHASUMS256 校验，与 dsh-pet 共享同一路径，已有现成 exe 则直接复用）；下载过程原子、单飞，失败只进 `/status.card.bootstrap` 诊断，绝不阻塞或拖挂通知主链路。
+四层都在插件包内，**不开监听端口、不写 `%APPDATA%`、不碰托盘**。卡片用的 `electron.exe` 本机没有时，`lib/bootstrap.js`（0.12.0）可自举下载一份到 `~/.dsh/electron/electron.exe`（npmmirror 镜像 + SHASUMS256 校验，已有现成 exe 则直接复用）；下载过程原子、单飞，失败只进 `/status.card.bootstrap` 诊断，绝不阻塞或拖挂通知主链路。
 
 观察层的**加载形态**：`lib/client.js` 由宿主当经典脚本执行，自注册 `window.__ModuleLoader__.load({ id: 'dsh-notice-helper', factory })`，导出走 `module.exports.{name, inject, apply}` —— **不是 ESM**。上一版误写成 ESM，`export const inject` 一行就让整个 `web boot` 失败（`Uncaught SyntaxError: Unexpected token 'export'`，2026-11-19，详见 `docs/PLUGIN-DEV.md` 第 0 节）。宿主半 `lib/index.js` 仍是常规 ESM，两半机制不同，不要互相抄。ABI 由 `docs/evidence/client-loader-sim.mjs` 用假加载器执行真文件守住。
 
@@ -195,12 +195,12 @@ DSH 桌面版把宿主当纯 Node 跑（`ELECTRON_RUN_AS_NODE`），`require('el
 
 - **为什么是子进程**：宿主是 `ELECTRON_RUN_AS_NODE`，没有 `BrowserWindow`；页面半的 DOM 出不了 DSH 窗口。详见 `docs/DECISIONS.md` D8。
 - **Electron 路径**：`DSH_NOTICE_ELECTRON` → `~/.dsh/electron/electron.exe` → `<resourcesPath>/electron.exe`，第一个存在的即用；都没有就 `{spawned:false, reason:'no-electron'}`，不抛异常。0.12.0 起 `no-electron` 会触发 `lib/bootstrap.js` 自举下载（设置页「桌面卡片」组可关，关闭后维持原行为只记诊断），成功后下一次 `show()` 即可用；下载进行中 `show()` 行为与 0.11 完全一致（不等待、不阻塞）。
-- **payload 走 argv 的 base64url 参数**（0.3.1 定案）：`[main.cjs, '--payload-b64', <base64url(JSON)>]`，字段 `title/body/kind/count/hwnd/anchorRect/ttlMs/theme`。**不能走 stdin**：Windows 上 Electron 主进程收不到 piped stdin（`dsh-pet/lib/index.js:3463` 注释原话「不走 stdin —— Electron 主进程收不到 piped stdin」，它因此改用 HTTP 回调）；**也不能走裸 JSON 命令行**：引号、中文、长度都会被 cmd 转义搞坏。base64url 只含 `[A-Za-z0-9_-]`，无转义风险；`main.cjs` 保留 stdin 读法作兜底。反方向 stdout 是可靠的（dsh-pet 就靠 `child.stdout` 收协议行）。
+- **payload 走 argv 的 base64url 参数**（0.3.1 定案）：`[main.cjs, '--payload-b64', <base64url(JSON)>]`，字段 `title/body/kind/count/hwnd/anchorRect/ttlMs/theme`。**不能走裸 JSON 命令行**：引号、中文、长度都会被 cmd 转义搞坏；base64url 只含 `[A-Za-z0-9_-]`，无转义风险。**stdin 兜底（0.13.1 修正）**：冷路径 argv 是唯一入口，但 stdin 读法保留为兜底——0.13.0 及以前只读第一行，后续 JSON 行被静默丢弃，0.13.1 `startStdinReader()` 改为逐行循环 parsePayload→showWarm。反方向 stdout 是可靠的行协议通道。
 - **必须删掉子进程环境里的 `ELECTRON_RUN_AS_NODE`**：宿主带着这个变量，直接继承会让 `electron.exe` 当 Node 跑，窗口永远不出现。
 - **单实例**：宿主只留一个 child；新的 attention 先 `kill()` 旧的再 spawn，连续事件不堆卡片。
 - **ready / click / close 三条协议**：子进程 stdout 一行一条；`ready` 只更新 `lastCard`，`click` 让宿主走 `focusWindow(hwnd)` 的降级链把 DSH 拉回来（`via` 可在 `/status.card.lastClick.focus.via` 看到）再 kill，`close`（×）直接 kill。子进程的 stderr 只留最后 4 KB 进诊断。
 - **不抢焦点**：`focusable:false` + `showInactive()`，绝不 `show()`/`focus()`；`skipTaskbar:true` 不进任务栏。
-- **位置**：`screen.getDisplayMatching(anchorRect)` 取工作区（`anchorRect` 来自 `windowBounds(target.hwnd)`，见表现层「锚点矩形」；拿不到就用主屏），右下角距边 16 px。0.7.0 起落位前先做**离屏校验**：`assets/card/geometry.cjs` 的 `checkAnchor(rect, screens)` 判「宽或高 < 50」「坐标非有限值」「与所有 `screen.getAllDisplays().bounds` 都无交集」，任一命中就当没锚点 —— stderr 记 `anchor-offscreen: <reason>` 并退回 `getPrimaryDisplay()`。没有这道闸，哨兵矩形会被 `getDisplayMatching` 匹配到离它最近的主屏。`placeCard` / `checkAnchor` 都是纯函数，离线可测多屏偏移。
+- **位置（0.13.1 改版）**：选屏用**相交面积最大**的显示器，不再用 `screen.getDisplayMatching`——后者按矩形中心判定，副屏 anchor 中心被 DPI 混排/负坐标偏移时会判到主屏（真机 0.13.0 实证：anchorRect 在副屏、卡片弹主屏）。`assets/card/geometry.cjs` 新增纯函数 `pickDisplayIndex(anchorRect, displays)`（与 monitor bounds 相交面积最大者胜，无相交→-1 回落 primary）与 `pickDisplayWorkArea`；`main.cjs` 的 `placementFor`/`displayInfo` 改用它。`anchorRect` 来自 `windowBounds(target.hwnd)`（见表现层「锚点矩形」；拿不到就用主屏），右下角距边 16 px。落位前仍先做**离屏校验**：`checkAnchor(rect, screens)` 判「宽或高 < 50」「坐标非有限值」「与所有 `screen.getAllDisplays().bounds` 都无交集」，任一命中就当没锚点 —— stderr 记 `anchor-offscreen: <reason>` 并退回 `getPrimaryDisplay()`。`placeCard` / `checkAnchor` / `pickDisplayIndex` 都是纯函数，离线可测多屏/DPI 混排。
 - **计时**：默认 8000 ms 自动收；鼠标进入暂停，离开后 3000 ms 宽限（`HOVER_LEAVE_GRACE_MS`）。
 - **配置开关**（无配置文件，环境变量即可）：`DSH_NOTICE_CARD=0` 关卡片、`DSH_NOTICE_CARD_TTL_MS` 改 TTL（1000–60000）、`DSH_NOTICE_SUPPRESS_FOCUSED=0` 关前台抑制。
 
@@ -226,9 +226,9 @@ DSH 桌面版把宿主当纯 Node 跑（`ELECTRON_RUN_AS_NODE`），`require('el
   - `{"op":"shutdown"}` —— 退出（空闲超时、开关关闭、插件卸载）。
 - **反向仍是 stdout 行协议**（`ready | click | close | closed:<reason> | error:…`，只加字段不改形状）：`ready mode=prewarm pipe=<name> rssMb=<n> timing={…}`、新增 `shown mode=warm shownMs=… sendMs=… pipeConnectMs=… rssMb=… sent=<ISO>`。宿主的 `parseTokens()` 是花括号/引号/转义感知的 k=v 扫描器 —— `timing={…}` 里带空格的 Windows 路径不会把这一行切碎；`parseReadyLine()` 仍然只认 `ready` 前缀，坏 JSON 一律当无 timing。
 - **渲染端更新不走 `executeJavaScript`**：`webContents.send('card:payload')` → `preload.cjs` 的 `onPayload(cb)`（`contextBridge` 暴露，返回退订函数）→ `renderer.js` 的 `apply(data)`。理由除了 CSP（`script-src 'self'` 不禁止 `executeJavaScript`，但它等于把 payload 拼进代码串）更重要的是**只有一条渲染路径**：冷路径启动时用 `loadFile` 的 query 调同一个 `apply()`，warm 路径用 IPC 调同一个 `apply()`。
-- **确定性主题**：`main.cjs` 仍设 `nativeTheme.themeSource`（`system` 时跟随系统），同时渲染端给 `<html>` 打 `data-theme="dark|light"`，`system` 则删掉该属性落回 `@media (prefers-color-scheme)`。`card.css` 因此有三档：`:root[data-theme="dark"]`、`:root[data-theme="light"]`、`@media (prefers-color-scheme: light) { :root:not([data-theme]) }`。纯函数在 `assets/card/theme.js`（经典脚本，`window.DshCardTheme`），离线用 `node:vm` 测。
+- **确定性主题（0.13.1 改版）**：`theme==='system'` 时**不再依赖 `@media (prefers-color-scheme)`**——真机实证该 media query 在 Electron 透明无框窗口里不可靠（深色 Windows 出白卡）。`main.cjs` 现在用 `nativeTheme.shouldUseDarkColors` 把 system 实时解析成具体 `dark|light`（`effectiveTheme()`），冷路径 query、early-paint payload、warm payload 全部送解析后的具体值；渲染端 `applyThemeAttr` 仍然给 `<html>` 打 `data-theme`，三档 CSS 不变。**运行中跟随**：`watchSystemTheme()` 挂 `nativeTheme.on('updated')`，currentTheme 为 system 且卡片已显示时重解析并 `webContents.send('card:payload', …)` 热推（复用既有 payload 通道，不加新 IPC、不动 preload）。纯函数在 `assets/card/theme.js`（经典脚本，`window.DshCardTheme`），离线用 `node:vm` 测。
 - **计量**：warm 显示写 `shown` 行（`shownMs` = 收到消息→`showInactive()` 返回，`sendMs` = 收到→发出前，`pipeConnectMs` = 连上→本次收到），并 `appendWarmTiming()` 追加一条 `mode:"warm"` 记录到 `<userData>\card-timing.jsonl`（**不占**冷路径那条单行 `outcome` 槽），宿主侧同时有 `/status.card.prewarm.{warmShows,lastShownMs,lastSendMs,lastPipeConnectMs}`。事件→可见的总时延 = 宿主 `warm.sentAt` 到卡片 `shown` 行，两侧都是 `Date.now()`。
-- **空闲退出**：`PREWARM_IDLE_MS = 5 分钟`，`spawn` / `connect` / 每次 `show` 各重置一次；到点 `kill('idle')`：能问就先发 `{"op":"shutdown"}`，再 `KILL_GRACE_MS = 1500` 兜底 `proc.kill()`。**退出后不立刻重起**：下一个事件按冷路径走（`coldSpawns++`），再下一次事件之后才 `warmCard()` 重新预热 —— 否则空闲期每个事件都会白起一次进程。
+- **空闲退出（0.13.1 调整）**：`PREWARM_IDLE_MS = 10 分钟`（0.8.0–0.13.0 是 5 分钟——真机实证 5 分钟空闲退出后若长时间无事件，用户感知就是「预热掉了、又是冷启动」，拉长一倍降低复发面），`spawn` / `connect` / 每次 `show` 各重置一次；到点 `kill('idle')`：能问就先发 `{"op":"shutdown"}`，再 `KILL_GRACE_MS = 1500` 兜底 `proc.kill()`。**退出原因记进 `status().lastExitReason`**（0.13.1 新诊断字段，/status.card.prewarm 透传——此前 idleExitAt 有值却看不出为什么退出）。**退出后不立刻重起**：下一个事件按冷路径走（`coldSpawns++`），再下一次事件之后才 `warmCard()` 重新预热 —— 否则空闲期每个事件都会白起一次进程。
 - **单实例与清理**：`prewarm.js` 只有一份 `resident` record；插件卸载 `dispose()` → `kill('dispose', {immediate:true})`（不等宽限期，卸载必须立刻干净）。卡片侧 `socket.on('close')` 时若自己没在关闭流程里，直接 `quitCard('host-gone')` —— 宿主崩了也不留孤儿进程/孤儿窗。
 - **降级链（最高优先级：绝不能让 DSH 因为卡片出事）**：spawn 失败 / `no-electron` / 管道 `listen` 失败 / 宿主 `connect` 失败或超时（`CONNECT_TIMEOUT_MS = 4000`）/ 复用中卡片自己崩 —— 每一种都只做两件事：写 `lastError`、`show()` 回落到原冷路径。`ready` 行缺 `pipe` 字段时沿用 spawn 时传进去的名字（进程是自己起的，名字已知，不必等它自报）。
 - **开关**：设置页「卡片通知」细节区第三行「预热常驻（弹得更快）」，默认开（缺字段按开，`!== false`），hint 写明代价。改这个字段**不重建控制器**：`handleConfigPost` 里 `!touchedCard && changed.includes('card.prewarm')` 时只 `card.setPrewarm(value)` + `warmCard()`，避免 `refreshCard()` 把正在显示的卡片误关。
@@ -252,7 +252,7 @@ DSH 桌面版把宿主当纯 Node 跑（`ELECTRON_RUN_AS_NODE`），`require('el
 
 - **配色走变量**：`:root` 定义深色（背景 `rgba(30,32,38,0.97)`、主文字 `#EDEEF1`、次文字 `rgba(237,238,241,0.62)`），`@media (prefers-color-scheme: light)` 覆盖成浅色一套。接主题只改变量块。
 
-**0.7.0 起卡片跟随 DSH 主题而不是 Windows 深浅色**：`main.cjs` 在 `new BrowserWindow()` **之前**设 `nativeTheme.themeSource = theme`（`dark`/`light`/`system`，非法值退 `system`），Chromium 的 `prefers-color-scheme` 随之下发，所以 `card.css` 一行没改。卡片进程只活 8 秒，不监听主题变化。这一步失败只 `logError`，卡片仍按系统主题出现。
+**0.7.0 起卡片跟随 DSH 主题而不是 Windows 深浅色**：`main.cjs` 在 `new BrowserWindow()` **之前**设 `nativeTheme.themeSource = theme`（`dark`/`light`/`system`，非法值退 `system`）。0.13.1 起 system 不再交给 Chromium 的 `prefers-color-scheme`（真机失效），由主进程 `shouldUseDarkColors` 解析成具体值下发，并对已显示卡片监听 `nativeTheme 'updated'` 热推（见「确定性主题」）。这一步失败只 `logError`，卡片仍按上次解析值出现。
 - **左侧强调**：4px 圆角渐变条，按 `data-kind` 换色 —— approval `#F59E0B→#FBBF24`、question `#3B82F6→#60A5FA`、plan-review `#A855F7→#C084FC`、other `#94A3B8→#CBD5E1`；0.9.0 增 complete `#10B981→#34D399`（绿）、failed `#EF4444→#F87171`（红）；图标 `currentColor` 取同一主色。
 - **图标**：`index.html` 里预置六套 16×16 内联 SVG（盾牌感叹号/圆问号/三行清单/铃铛/圆勾/圆感叹号），CSS 按 `#card[data-kind]` 只显示一套。**渲染层不注入 HTML**，`innerHTML` 全仓禁用，标题与正文只走 `textContent`。
 - **文字**：标题 13px/600/18px 单行省略；正文 12px/17px 两行截断（`-webkit-line-clamp:2`）；元信息 11px 左右分列 —— 左「共 N 项待确认」（`count>1` 且非完成卡）或 kind 标签（待授权/待回答/待确认/提醒/已完成/失败·中断），右固定「点击回到 DSH」。完成卡的正文与标签由 `renderer.js` 的 `KIND_BODY` / `KIND_LABEL` 填充，宿主不硬编码中文。
@@ -287,11 +287,11 @@ DSH 桌面版把宿主当纯 Node 跑（`ELECTRON_RUN_AS_NODE`），`require('el
     "error":    { "type": "builtin", "id": "windows-exclamation" },
     "success":  { "type": "builtin", "id": "windows-notify" }
   },
-  "card": { "ttlMs": 8000, "suppressWhenFocused": true, "prewarm": true, "theme": "follow" }
+  "card": { "ttlMs": 8000, "approvalTtlMs": 300000, "suppressWhenFocused": true, "prewarm": true, "theme": "follow" }
 }
 ```
 
-- **读**：逐字段容错合并 —— 缺字段补默认（0.10.0：旧 `config.json` 无 `success` 键时自动补 `windows-notify`，不动用户其它设置）、类型不对回退默认、未知字段丢弃、`ttlMs` 夹到 `[3000,30000]`；`card.theme`（0.8.3）只收 `follow|dark|light`，非法值回退 `follow` 并在 note 记一笔；发现的偏差拼进 `lastError`。
+- **读**：逐字段容错合并 —— 缺字段补默认（0.10.0：旧 `config.json` 无 `success` 键时自动补 `windows-notify`，不动用户其它设置；0.13.1：无 `approvalTtlMs` 键自动补 300000）、类型不对回退默认、未知字段丢弃、`ttlMs` 夹到 `[3000,1800000]`（0.13.1 从 [3000,30000] 放宽，0=不自动收起）；`approvalTtlMs`（0.13.1）夹到 `[5000,3600000]`∪`{0}`（0=不自动收起，授权卡语义：超时自动收走且不产生 answered 记录——超时≠拒绝）；`card.theme`（0.8.3）只收 `follow|dark|light`，非法值回退 `follow` 并在 note 记一笔；发现的偏差拼进 `lastError`。
 - **坏文件**：JSON 解析失败或根不是对象 → 改名 `config.bad-<ISO时间戳>.json`（冒号/点换 `-`）→ 用默认值继续，原因进 `configError`。**绝不抛给路由。**
 - **写**：`config.json.tmp` → `renameSync` 覆盖；失败清理 tmp 并回 `{ok:false, reason:'write-failed', error}`。
 - **优先级**：`env > config`，但 env（`DSH_NOTICE_CARD` / `DSH_NOTICE_CARD_TTL_MS` / `DSH_NOTICE_SUPPRESS_FOCUSED`）**只作测试覆盖**，`/status.config.effective` 逐项标来源。
@@ -401,7 +401,7 @@ function registerSettingsPage(ctx) {
 |---|---|---|
 | 闪任务栏 | `enabled.flash` | 只有一段说明文字：`DSH 窗口在任务栏时就闪图标；被收进托盘时闪不到，只记一笔` |
 | 提示音 | `enabled.sound` | 四行分场景下拉（+ 每行「试听」；0.10.0 加「任务成功」），下面「我的音频」列表与上传入口 |
-| 桌面卡片 | `enabled.card` | 停留时长滑杆 + 「DSH 在前台就不弹卡片」（`card.suppressWhenFocused`，默认开，缺字段按开算）+「预热常驻」（`card.prewarm`，默认开）+「卡片主题」三选一（`card.theme`，白色=light / 黑色=dark / 跟随主题=follow，默认 follow，0.8.3） |
+| 桌面卡片 | `enabled.card` | 停留时长**数字输入框**两行（0.13.1，普通卡 3–1800s / 授权卡 5–3600s，0=不自动收起，400ms 去抖）+「DSH 在前台就不弹卡片」（`card.suppressWhenFocused`，默认开，缺字段按开算）+「预热常驻」（`card.prewarm`，默认开）+「卡片主题」三选一（`card.theme`，白色=light / 黑色=dark / 跟随主题=follow，默认 follow，0.8.3） |
 
 ### 六个交互
 
@@ -409,7 +409,7 @@ function registerSettingsPage(ctx) {
 |---|---|---|
 | 组总开关（闪任务栏/提示音/桌面卡片） | `POST /config {enabled:{<key>}}` | 乐观更新：先改 `config`，成功后以响应体为准，失败回滚到 `persisted` 并显示一行错误；关掉即隐藏该组细节 |
 | DSH 在前台就不弹卡片 | `POST /config {card:{suppressWhenFocused}}` | 只翻这一个字段；`toggleCardSuppress()` 里「缺字段 = 开」，第一次点击变关 |
-| 卡片停留时长 | `POST /config {card:{ttlMs}}` | 本地即时改，400ms 去抖；滑块 3000–30000、步进 500，右侧「N 秒」 |
+| 卡片停留时长（0.13.1 改数字输入） | `POST /config {card:{ttlMs}}` / `{card:{approvalTtlMs}}` | 本地即时改，400ms 去抖；两行 number input（秒）：「卡片停留时间」3–1800s（0=不自动收起）、「授权卡停留时间」5–3600s 默认 300s；0.13.0 及以前的滑杆+刻度已删除（对齐问题随之消失）；`buildPatch` 逐字段 diff，approvalTtlMs 变更不触发 refreshCard（只影响下一张） |
 | 卡片主题（0.8.3） | `POST /config {card:{theme}}` | 三选一「白色 / 黑色 / 跟随主题」，值分别 `light`/`dark`/`follow`，默认 follow；`changeCardTheme()` 只翻这一字段，`buildPatch` 只发 `{"card":{"theme":…}}`；宿主不改 `touchedCard`、不重建控制器，下一张卡生效 |
 | 分场景提示音 | `POST /config {sounds:{<scenario>:{type,id}}}` 然后 `POST /preview {scenario}` | 下拉分组「内置系统音 / 我的音频」（只列 `exists !== false` 的内置音 + 全部自定义音），值编码成 `builtin:<id>` / `custom:<id>`；改选即保存并自动试听一次 |
 | 上传 WAV | `POST /sound {name, dataBase64}` | `FileReader.readAsDataURL` 后截掉 `data:...;base64,`；成功只刷新列表并提示「已添加，可在下拉里选择」，**不自动选中** |

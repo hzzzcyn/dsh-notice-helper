@@ -1071,10 +1071,15 @@ window.__ModuleLoader__.load({
 
     const SETTINGS_BASE = '/dsh-notice-helper';
     const REQUEST_TIMEOUT_MS = 8000;
+    // 0.13.1: 秒为单位输入（数字框），0 = 不自动收起。范围与 lib/config.js
+    // 的 clampTtl / clampApprovalTtl 对齐：普通卡 3–1800 秒，授权卡 5–3600 秒。
     const TTL_MIN = 3000;
-    const TTL_MAX = 30000;
+    const TTL_MAX = 1_800_000;
     const TTL_STEP = 500;
     const TTL_DEFAULT = 8000;
+    const APPROVAL_TTL_MIN = 5000;
+    const APPROVAL_TTL_MAX = 3_600_000;
+    const APPROVAL_TTL_DEFAULT = 300_000;
 
     /** 场景的中文名与说明，顺序固定：待授权 / 待回答 / 异常提醒 / 任务成功。
      *  0.10.0 成功提示音从「待授权」独立出来，主任务完成时单独试听/选择。 */
@@ -1136,15 +1141,29 @@ window.__ModuleLoader__.load({
     }
 
     /**
-     * Clamp a TTL input to [3000, 30000] and floor it to the nearest 500 ms.
-     * Anything non-numeric (empty input, "abc", NaN) falls back to 8000.
+     * Clamp a TTL input (ms) to [3000, 1800000] and floor it to the nearest
+     * 500 ms. 0 means "never auto-hide" and is kept as-is; anything non-numeric
+     * (empty input, "abc", NaN) falls back to 8000.
      */
     function clampTtlInput(value) {
       const parsed = typeof value === 'number' ? value : Number.parseFloat(String(value === undefined || value === null ? '' : value).trim());
+      if (parsed === 0) return 0;
       if (!Number.isFinite(parsed) || parsed <= 0) return TTL_DEFAULT;
       const clamped = Math.min(TTL_MAX, Math.max(TTL_MIN, Math.round(parsed)));
       const stepped = Math.floor(clamped / TTL_STEP) * TTL_STEP;
       return Math.min(TTL_MAX, Math.max(TTL_MIN, stepped));
+    }
+
+    /**
+     * 0.13.1: same clamp for the approval card's own ttl. 0 = never hides;
+     * non-numeric falls back to the 5-minute default; everything else lives in
+     * [5000, 3600000] (aligned with lib/config.js clampApprovalTtl).
+     */
+    function clampApprovalTtlInput(value) {
+      const parsed = typeof value === 'number' ? value : Number.parseFloat(String(value === undefined || value === null ? '' : value).trim());
+      if (parsed === 0) return 0;
+      if (!Number.isFinite(parsed) || parsed <= 0) return APPROVAL_TTL_DEFAULT;
+      return Math.min(APPROVAL_TTL_MAX, Math.max(APPROVAL_TTL_MIN, Math.round(parsed)));
     }
 
     /**
@@ -1192,6 +1211,13 @@ window.__ModuleLoader__.load({
       const afterTtl = isPlainObject(to.card) ? to.card.ttlMs : undefined;
       if (typeof afterTtl === 'number' && afterTtl !== beforeTtl) {
         card.ttlMs = afterTtl;
+        cardChanged = true;
+      }
+      // 0.13.1: the approval card's ttl diffs exactly like ttlMs (number only).
+      const beforeApprovalTtl = isPlainObject(from.card) ? from.card.approvalTtlMs : undefined;
+      const afterApprovalTtl = isPlainObject(to.card) ? to.card.approvalTtlMs : undefined;
+      if (typeof afterApprovalTtl === 'number' && afterApprovalTtl !== beforeApprovalTtl) {
+        card.approvalTtlMs = afterApprovalTtl;
         cardChanged = true;
       }
       const beforeSuppress = isPlainObject(from.card) ? from.card.suppressWhenFocused : undefined;
@@ -1409,6 +1435,7 @@ window.__ModuleLoader__.load({
         sounds: nextSounds,
         card: {
           ttlMs: clampTtlInput(card.ttlMs === undefined ? TTL_DEFAULT : card.ttlMs),
+          approvalTtlMs: clampApprovalTtlInput(card.approvalTtlMs === undefined ? APPROVAL_TTL_DEFAULT : card.approvalTtlMs),
           suppressWhenFocused: card.suppressWhenFocused !== false,
           prewarm: card.prewarm !== false,
           bootstrapDownload: card.bootstrapDownload !== false,
@@ -1560,8 +1587,11 @@ window.__ModuleLoader__.load({
       hint: { fontSize: '12px', color: UI_COLORS.muted, lineHeight: '1.5' },
       row: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px', minHeight: '32px' },
       rowText: { display: 'flex', flexDirection: 'column', gap: '2px', minWidth: 0 },
-      // 0.13.0 M3: the four sound scenario rows share one 72px label column.
-      soundRowText: { display: 'flex', flexDirection: 'column', gap: '2px', width: '72px', flex: '0 0 72px' },
+      // 0.13.0 M3: the four sound scenario rows share one label column that
+      // still leaves room for the hint to wrap naturally (0.13.1: the fixed
+      // 72px column squeezed hints into three-word strips next to a wide gap;
+      // min-width + flex-grow keeps the controls aligned AND readable).
+      soundRowText: { display: 'flex', flexDirection: 'column', gap: '2px', minWidth: '200px', flex: '1 1 auto', paddingRight: '12px' },
       rowLabel: { fontSize: '13px', color: UI_COLORS.text },
       rowHint: { fontSize: '12px', color: UI_COLORS.muted },
       rowControl: { display: 'flex', alignItems: 'center', gap: '8px', flex: '0 0 auto' },
@@ -1604,6 +1634,18 @@ window.__ModuleLoader__.load({
       value: { fontSize: '12px', color: UI_COLORS.muted, minWidth: '52px', textAlign: 'right' },
       // 0.13.0 S2: the value reads accent-coloured while a drag is pending.
       valueActive: { fontSize: '12px', color: UI_COLORS.accent, minWidth: '52px', textAlign: 'right', fontWeight: 600 },
+      // 0.13.1: number input (seconds) replaces the slider; native spinner,
+      // token colours only, no custom chrome.
+      numberInput: {
+        fontSize: '13px',
+        color: UI_COLORS.text,
+        background: UI_COLORS.field,
+        border: '1px solid ' + UI_COLORS.border,
+        borderRadius: '8px',
+        padding: '5px 8px',
+        width: '96px',
+        colorScheme: 'inherit',
+      },
       // 0.13.0 S2: tick labels under the slider (3s / 8s默认 / 15s / 30s).
       tickRow: {
         display: 'flex',
@@ -2159,28 +2201,47 @@ window.__ModuleLoader__.load({
           submit(buildPatch(next, persistedRef.current || base));
         }, [submit]);
 
-        /** Slider moves locally at once; only the last value is persisted (400 ms). */
-        const changeTtl = useCallback((value) => {
+        /**
+         * Number input moves locally at once; only the last value is persisted
+         * (400 ms debounce per field). Seconds in, ms out - 0 passes through
+         * (never auto-hide). Shared by both TTL rows; `field` selects which key
+         * moves. 0.13.1 follow-up: the debounce timer is keyed BY FIELD
+         * (`ttlTimerRef.current = { [field]: id }`) so editing one row no
+         * longer cancels the other row's pending submit, and the per-row
+         * highlight (`ttlNumberRow`) reads only its own slot.
+         */
+        const changeTtlField = useCallback((field, rawSeconds, fallbackMs) => {
           const base = configRef.current;
           if (!base) return;
-          const ttl = clampTtlInput(value);
+          const seconds = typeof rawSeconds === 'number' ? rawSeconds : Number.parseFloat(String(rawSeconds ?? '').trim());
+          const ms = field === 'approvalTtlMs'
+            ? clampApprovalTtlInput(Number.isFinite(seconds) ? seconds * 1000 : fallbackMs)
+            : clampTtlInput(Number.isFinite(seconds) ? seconds * 1000 : fallbackMs);
           const next = cloneConfig(base);
-          next.card.ttlMs = ttl;
+          next.card[field] = ms;
           configRef.current = next;
           setConfig(next);
-          if (ttlTimerRef.current !== null) clearTimeout(ttlTimerRef.current);
-          ttlTimerRef.current = setTimeout(() => {
-            ttlTimerRef.current = null;
+          const pending = ttlTimerRef.current && typeof ttlTimerRef.current === 'object' ? ttlTimerRef.current : {};
+          if (pending[field]) clearTimeout(pending[field]);
+          pending[field] = setTimeout(() => {
+            const live = ttlTimerRef.current && typeof ttlTimerRef.current === 'object' ? ttlTimerRef.current : {};
+            delete live[field];
             if (!mountedRef.current) return;
             const current = configRef.current;
             const confirmed = persistedRef.current;
             if (!current || !confirmed) return;
             const patch = buildPatch(current, confirmed);
-            if (!patch.card || typeof patch.card.ttlMs !== 'number') return;
+            if (!patch.card || typeof patch.card[field] !== 'number') return;
             setNotice(null);
-            submit({ card: { ttlMs: patch.card.ttlMs } });
+            submit({ card: { [field]: patch.card[field] } });
           }, 400);
+          ttlTimerRef.current = pending;
         }, [submit]);
+
+        /** 普通卡停留秒数（0 = 不自动收起）。 */
+        const changeTtl = useCallback((raw) => changeTtlField('ttlMs', raw, TTL_DEFAULT), [changeTtlField]);
+        /** 授权卡停留秒数（0 = 不自动收起，默认 300 秒）。 */
+        const changeApprovalTtl = useCallback((raw) => changeTtlField('approvalTtlMs', raw, APPROVAL_TTL_DEFAULT), [changeTtlField]);
 
         const preview = useCallback(async (scenario) => {
           if (mountedRef.current) setPreviewing(scenario);
@@ -2284,7 +2345,11 @@ window.__ModuleLoader__.load({
           return () => {
             mountedRef.current = false;
             removeSettingsStyle();
-            if (ttlTimerRef.current !== null) {
+            const pending = ttlTimerRef.current && typeof ttlTimerRef.current === 'object' ? ttlTimerRef.current : null;
+            if (pending) {
+              for (const id of Object.values(pending)) clearTimeout(id);
+              ttlTimerRef.current = null;
+            } else if (typeof ttlTimerRef.current === 'number') {
               clearTimeout(ttlTimerRef.current);
               ttlTimerRef.current = null;
             }
@@ -2476,18 +2541,50 @@ window.__ModuleLoader__.load({
             }));
         }
 
-        /** 0.13.0 S2: 滑杆下的刻度（3s / 8s默认 / 15s / 30s）。 */
-        function ttlTicks() {
-          const ticks = ['3s', '8s（默认）', '15s', '30s'];
-          return h('div', { style: UI.tickRow, 'aria-hidden': 'true' },
-            ticks.map((label, index) => h('span', { key: 'tick-' + index }, label)));
+        /**
+         * 0.13.1: 数字输入行（秒）。滑杆 + 刻度整排替换：滑杆对「精确到秒」的
+         * 语义太钝，刻度行的对齐问题也随之消失。0.13.1 追加轮：高亮只看本行
+         * （timer 按 field 分桶，「永久停留」开关管 0 值——输入框只管秒数）。
+         */
+        function ttlNumberRow(key, label, hint, valueMs, onChange, field, defaultMs) {
+          const seconds = valueMs === 0 ? 0 : Math.round(valueMs / 1000);
+          const forever = valueMs === 0;
+          const pending = ttlTimerRef.current && typeof ttlTimerRef.current === 'object' ? ttlTimerRef.current : null;
+          const dragging = !!(pending && pending[field]);
+          const maxSeconds = Math.round((field === 'approvalTtlMs' ? APPROVAL_TTL_MAX : TTL_MAX) / 1000);
+          return h('div', { key, style: UI.row },
+            h('div', { style: UI.rowText },
+              h('div', { style: UI.rowLabel }, label),
+              h('div', { style: UI.rowHint }, forever ? '卡片不自动收起；点右侧开关恢复默认时长' : hint)),
+            h('div', { style: UI.rowControl },
+              h(Switch, {
+                checked: forever,
+                label: label.replace(/（秒）/, '') + '永久停留开关',
+                onToggle: () => onChange(forever ? null : '0'),
+              }),
+              h('input', {
+                type: 'number',
+                className: 'nh-number',
+                min: 0,
+                max: maxSeconds,
+                step: 1,
+                value: forever ? '' : seconds,
+                placeholder: forever ? '—' : null,
+                disabled: forever,
+                'aria-label': label + '（秒，0 或永久停留开关 = 不自动收起）',
+                onChange: (event) => onChange(event.target.value),
+                style: dragging ? Object.assign({}, UI.numberInput, { borderColor: UI_COLORS.accent }) : UI.numberInput,
+              }),
+              h('span', {
+                style: dragging ? UI.valueActive : UI.value,
+                'aria-label': forever ? '永久停留' : null,
+              }, forever ? '永久' : seconds + ' 秒')));
         }
 
-        /** 桌面卡片：停留时长滑杆 + 主题三选一 + 两个开关。 */
+        /** 桌面卡片：两个停留时长数字框 + 主题三选一 + 开关。 */
         function cardDetails(group) {
           const ttl = config.card.ttlMs;
-          const seconds = trimDecimal(ttl / 1000) + ' 秒';
-          const dragging = ttlTimerRef.current !== null;
+          const approvalTtl = config.card.approvalTtlMs;
           return h('div', { key: group.key + '-details', style: UI.details },
             h('div', { style: UI.hint }, group.hint),
             h('div', { style: UI.row },
@@ -2496,23 +2593,8 @@ window.__ModuleLoader__.load({
                 h('div', { style: UI.rowHint }, '白色 / 黑色固定外观；跟随主题跟 DSH 当前主题一致（默认）')),
               h('div', { style: UI.rowControl }, cardThemeSelect())),
             h('div', { style: UI.details },
-              h('div', { style: UI.row },
-                h('div', { style: UI.rowText },
-                  h('div', { style: UI.rowLabel }, '自动收起时间'),
-                  h('div', { style: UI.rowHint }, '3000–30000 毫秒，拖动后自动保存')),
-                h('div', { style: UI.rowControl },
-                  h('input', {
-                    type: 'range',
-                    min: TTL_MIN,
-                    max: TTL_MAX,
-                    step: TTL_STEP,
-                    value: ttl,
-                    'aria-label': '卡片停留时长（毫秒）',
-                    onChange: (event) => changeTtl(event.target.value),
-                    style: UI.slider,
-                  }),
-                  h('span', { style: dragging ? UI.valueActive : UI.value }, seconds))),
-              ttlTicks()),
+              ttlNumberRow('ttlMs-row', '卡片停留时间（秒）', '普通提醒卡停留 3–1800 秒后自动收起；开「永久停留」则不自动收起', ttl, changeTtl, 'ttlMs', TTL_DEFAULT),
+              ttlNumberRow('approvalTtlMs-row', '授权卡停留时间（秒）', '待授权卡片单独控制，默认 300 秒；开「永久停留」则不自动收起', approvalTtl, changeApprovalTtl, 'approvalTtlMs', APPROVAL_TTL_DEFAULT)),
             h('div', { style: UI.row },
               h('div', { style: UI.rowText },
                 h('div', { style: UI.rowLabel }, 'DSH 在前台就不弹卡片'),
@@ -2536,7 +2618,7 @@ window.__ModuleLoader__.load({
             h('div', { style: UI.row },
               h('div', { style: UI.rowText },
                 h('div', { style: UI.rowLabel }, '自动下载 Electron'),
-                h('div', { style: UI.rowHint }, '没有 electron.exe 时自动从 npmmirror 下载一份（与 dsh-pet 共享）；关掉后缺 electron 就只记诊断，不再下载')),
+                h('div', { style: UI.rowHint }, '缺 electron.exe 时自动从 npmmirror 下载一份；没有它右下角卡片弹不出来，任务栏闪烁和提示音不受影响（走系统原生通道）')),
               h('div', { style: UI.rowControl },
                 h(Switch, {
                   checked: config.card.bootstrapDownload !== false,
@@ -2553,12 +2635,26 @@ window.__ModuleLoader__.load({
                   h('div', { style: UI.rowHint },
                     view.failed ? h('span', { style: UI.error }, view.text) : view.text)),
                 h('div', { style: UI.rowControl },
-                  h('button', {
-                    type: 'button',
-                    style: UI.button,
-                    disabled: running,
-                    onClick: retryBootstrap,
-                  }, view.failed || snapshot.state === 'disabled' || snapshot.state === 'idle' ? '立即下载' : '后台进行中…')));
+                  // 0.13.1 follow-up round 2: ready renders NO button at all -
+                  // the status line already says 就绪, and any download-flavored
+                  // button (live or disabled placeholder) reads as "something is
+                  // happening" when nothing is. Only busy states get the
+                  // disabled placeholder; failed/idle/disabled get 立即下载.
+                  running
+                    ? h('button', {
+                      type: 'button',
+                      style: UI.button,
+                      disabled: true,
+                      onClick: retryBootstrap,
+                    }, '后台进行中…')
+                    : snapshot.state === 'ready'
+                      ? null
+                      : h('button', {
+                        type: 'button',
+                        style: UI.button,
+                        disabled: false,
+                        onClick: retryBootstrap,
+                      }, '立即下载')));
             })());
         }
 
@@ -2720,6 +2816,9 @@ window.__ModuleLoader__.load({
     exports.__test = {
       buildPatch,
       clampTtlInput,
+      clampApprovalTtlInput,
+      TTL_MAX,
+      APPROVAL_TTL_DEFAULT,
       // Grouping model (0.6.0): decides which detail block exists at all.
       groupPlan,
       toggleEnabled,

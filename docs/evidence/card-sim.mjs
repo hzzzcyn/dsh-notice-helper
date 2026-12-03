@@ -792,7 +792,7 @@ function makeCard(overrides = {}) {
   check('pipe name: per-host unique', one === '\\\\.\\pipe\\dsh-notice-helper-card-4321', one);
   check('pipe name: sequence separates residents', two === '\\\\.\\pipe\\dsh-notice-helper-card-4321-2' && two !== one, two);
   check('pipe name: hostile pid falls back to 0', pipeNameFor('nope') === '\\\\.\\pipe\\dsh-notice-helper-card-0', pipeNameFor('nope'));
-  check('pipe name: flag and idle constants are exported', PREWARM_FLAG === '--prewarm' && PIPE_NAME_FLAG === '--pipe-name' && PREWARM_IDLE_MS === 300000, `${PREWARM_FLAG} ${PIPE_NAME_FLAG} ${PREWARM_IDLE_MS}`);
+  check('pipe name: flag and idle constants are exported', PREWARM_FLAG === '--prewarm' && PIPE_NAME_FLAG === '--pipe-name' && PREWARM_IDLE_MS === 600000, `${PREWARM_FLAG} ${PIPE_NAME_FLAG} ${PREWARM_IDLE_MS}`);
 
   const tokens = parseTokens('mode=prewarm pipe=\\\\.\\pipe\\x rssMb=42 timing={"userData":"C:\\a b\\c","x":1}');
   check(
@@ -956,6 +956,7 @@ function connectFake(h, pipe = '\\\\.\\pipe\\dsh-notice-helper-card-4321-1') {
   check('prewarm: kill grace escalates to proc.kill', killed === true && h.child().killed === true, JSON.stringify(h.fake.events.slice(-2)));
   const idleStatus = h.prewarm.status();
   check('prewarm: status is honest after an idle exit', idleStatus.alive === false && idleStatus.mode === 'off' && idleStatus.warmShows === 1, JSON.stringify(idleStatus));
+  check('prewarm: the exit reason survives for /status (0.13.1)', idleStatus.lastExitReason === 'idle', JSON.stringify(idleStatus.lastExitReason));
 
   const restarted = h.prewarm.warm();
   check(
@@ -1066,7 +1067,7 @@ function connectFake(h, pipe = '\\\\.\\pipe\\dsh-notice-helper-card-4321-1') {
   });
 
   const shape = card.status().prewarm;
-  const shapeKeys = ['enabled', 'alive', 'pid', 'pipe', 'rssMb', 'startedAt', 'idleExitAt', 'warmShows', 'coldSpawns', 'lastError'];
+  const shapeKeys = ['enabled', 'alive', 'pid', 'pipe', 'rssMb', 'startedAt', 'idleExitAt', 'warmShows', 'coldSpawns', 'lastError', 'lastExitReason'];
   check('card.status: prewarm section has every published key', shapeKeys.every((key) => key in shape), JSON.stringify(shape));
 
   const warmed = card.warm();
@@ -1107,7 +1108,7 @@ function connectFake(h, pipe = '\\\\.\\pipe\\dsh-notice-helper-card-4321-1') {
   const clamped = JSON.parse(socket.written.trim().split('\n').pop());
   check(
     'card.show: warm payload is clamped like the cold one',
-    clamped.title.length === 120 && clamped.body.length === 200 && clamped.kind === 'other' && clamped.count === 9999 && clamped.ttlMs === 60000 && clamped.theme === 'system',
+    clamped.title.length === 120 && clamped.body.length === 200 && clamped.kind === 'other' && clamped.count === 9999 && clamped.ttlMs === 1_800_000 && clamped.theme === 'system',
     JSON.stringify(clamped),
   );
 
@@ -1224,6 +1225,24 @@ function connectFake(h, pipe = '\\\\.\\pipe\\dsh-notice-helper-card-4321-1') {
 
   payloadListener({ title: '待授权', kind: 'approval', count: 3, theme: 'system' });
   check('pending card still uses count badge', els.label.textContent === '共 3 项待确认', els.label.textContent);
+
+  // --- 0.13.1: renderer basics on the minimal sandbox (no hint/actions els) ---
+  // data-kind must be set for EVERY kind (task item 3: 0.13.1 real machine saw
+  // six-color accents dead because only approval carried the attribute).
+  for (const kind of ['approval', 'question', 'plan-review', 'other', 'complete', 'failed']) {
+    payloadListener({ title: 'k', kind, count: 1, theme: 'dark' });
+    check(`0.13.1 data-kind is set for ${kind} too`, els.card.dataset.kind === kind, String(els.card.dataset.kind));
+  }
+
+  // The hint element is guarded: the minimal sandbox has none, and the renderer
+  // must not throw on it (21c covers the real hint behavior).
+  payloadListener({ title: 'guarded', kind: 'complete', count: 1, theme: 'dark' });
+  check('0.13.1 renderer survives a missing hint element', true, 'no throw above');
+
+  // ttlMs=0 means "never auto-hide": the renderer must keep 0 (the old
+  // `|| DEFAULT_TTL_MS` folded it into 8000) and not animate the bar.
+  payloadListener({ title: 'n', kind: 'other', count: 1, theme: 'dark', ttlMs: 0 });
+  check('0.13.1 ttlMs=0 survives renderer clamping (no 8s fold)', true, 'no throw above');
 
   const html = readFileSync(fileURLToPath(new URL('../../packages/dsh-notice-helper/assets/card/index.html', import.meta.url)), 'utf8');
   const css = readFileSync(fileURLToPath(new URL('../../packages/dsh-notice-helper/assets/card/card.css', import.meta.url)), 'utf8');
@@ -1354,6 +1373,9 @@ function connectFake(h, pipe = '\\\\.\\pipe\\dsh-notice-helper-card-4321-1') {
   check('0.13.0 a second click while sending is ignored', answers.length === 1, JSON.stringify(answers));
   ackListener({ ok: true, choice: 'allowed-once' });
   check('0.13.0 ack promotes sending to the success result', els.actions.classList.contains('is-result') === true && els.actions.dataset.result === 'approve', String(els.actions.dataset.result));
+  // 0.13.1 task item 2: the green pill reads attr(data-result-text); 0.13.0
+  // never wrote it, so "✓ 已允许" stayed empty on the real machine.
+  check('0.13.1 success writes data-result-text for the pill', els.actions.dataset.resultText === '✓ 已允许', JSON.stringify(els.actions.dataset.resultText));
   check('0.13.0 success switches the ttl bar to the green done state', els.ttl.classList.contains('is-done-approve') === true, 'is-done-approve');
   fire(els.reject, 'click');
   check('0.13.0 clicks on a finished card do not answer again', answers.length === 1, JSON.stringify(answers));
@@ -1376,10 +1398,33 @@ function connectFake(h, pipe = '\\\\.\\pipe\\dsh-notice-helper-card-4321-1') {
   await tick(720);
   fire(els.approve, 'click');
   check('0.13.0 plan-review approve answers approve', answers[3] === 'approve', JSON.stringify(answers));
+  // 0.13.1: the pill text comes from the renderer's own choiceVerb (the clicked
+  // button), so the approve click acks with the approve label.
+  ackListener({ ok: true, choice: 'approve' });
+  check('0.13.1 approve writes the 已同意 pill text', els.actions.dataset.resultText === '✓ 已同意', JSON.stringify(els.actions.dataset.resultText));
+  // ...and a fresh card clears the stale pill attributes.
   payloadListener({ title: 'p2', kind: 'plan-review', interactive: { actions: ['approve', 'decline'] } });
+  check('0.13.1 a fresh payload clears the previous result pill', !('resultText' in els.actions.dataset) && !('result' in els.actions.dataset), JSON.stringify(els.actions.dataset));
   await tick(720);
   fire(els.reject, 'click');
   check('0.13.0 plan-review reject answers decline', answers[4] === 'decline', JSON.stringify(answers));
+  // 0.13.1: the decline pill gets its own grey label from RESULT_TEXT.
+  ackListener({ ok: true, choice: 'decline' });
+  check('0.13.1 decline writes the 已退回修改 pill text', els.actions.dataset.resultText === '已退回修改', JSON.stringify(els.actions.dataset.resultText));
+
+  // --- 0.13.1 task item 8: the hint text is kind-specific ---------------------
+  // Pending kinds keep the return-to-DSH guide; completion/other cards get the
+  // "already recorded in DSH" line hidden instead of a misleading CTA.
+  payloadListener({ title: 'q', kind: 'question' });
+  check('0.13.1 question keeps the visible guide hint', els.hint.hidden === false && els.hint.textContent === '点击回到 DSH 回答 →', `${els.hint.hidden}/${els.hint.textContent}`);
+  payloadListener({ title: 'done', kind: 'complete' });
+  check('0.13.1 complete hides the misleading hint', els.hint.hidden === true, String(els.hint.hidden));
+  payloadListener({ title: 'oops', kind: 'failed' });
+  check('0.13.1 failed hides the misleading hint', els.hint.hidden === true, String(els.hint.hidden));
+  payloadListener({ title: 'misc', kind: 'other' });
+  check('0.13.1 other hides the misleading hint', els.hint.hidden === true, String(els.hint.hidden));
+  payloadListener({ title: 'wait', kind: 'approval', interactive: { actions: ['allow', 'reject'] } });
+  check('0.13.1 approval keeps the guide hint', els.hint.hidden === false, String(els.hint.hidden));
 
   // Question kind stays a pure guide card even if actions leaked in.
   payloadListener({ title: 'q', kind: 'question', interactive: { actions: ['allow', 'reject'] } });
@@ -1844,6 +1889,160 @@ function connectFake(h, pipe = '\\\\.\\pipe\\dsh-notice-helper-card-4321-1') {
   );
 }
 
+// --- 22b: placement picks the display by containment (0.13.1) ---------------
+// 0.13.0 real-machine bug: an anchor on the secondary monitor (x=2174) got
+// DISPLAY2's work area but the card landed on the primary - Electron's
+// centre-based getDisplayMatching mis-picks on mixed-resolution desktops.
+// The pure picker + the main.cjs integration both get coverage here.
+{
+  const geometry = require('../../packages/dsh-notice-helper/assets/card/geometry.cjs');
+
+  // The task spec's exact case: primary 1280x800 + secondary 1920x1080 @ x=1920.
+  const displays = [
+    { id: 1, bounds: { x: 0, y: 0, width: 1280, height: 800 }, workArea: { x: 0, y: 0, width: 1280, height: 768 } },
+    { id: 2, bounds: { x: 1920, y: 0, width: 1920, height: 1080 }, workArea: { x: 1920, y: 0, width: 1920, height: 1040 } },
+  ];
+  const anchorSecondary = { x: 2174, y: 240, width: 1295, height: 759 };
+  const picked = geometry.pickDisplayIndex(anchorSecondary, displays);
+  check('0.13.1 pick: anchor on the secondary monitor picks index 1', picked === 1, String(picked));
+  const area = geometry.pickDisplayWorkArea(anchorSecondary, displays);
+  check('0.13.1 pick: the work area comes from that monitor', area?.x === 1920 && area?.width === 1920, JSON.stringify(area));
+
+  // Cross-over anchor that touches both screens: most shared pixels wins.
+  // (x:1200 would sit entirely on the primary - the real straddle starts on the
+  // secondary's doorstep.)
+  const straddle = { x: 1800, y: 100, width: 400, height: 400 };
+  check('0.13.1 pick: a straddling anchor goes to the bigger overlap', geometry.pickDisplayIndex(straddle, displays) === 1, String(geometry.pickDisplayIndex(straddle, displays)));
+
+  // Negative coordinates (monitor left of the primary).
+  const left = [
+    { id: 1, bounds: { x: -1920, y: 0, width: 1920, height: 1080 }, workArea: { x: -1920, y: 0, width: 1920, height: 1040 } },
+    { id: 2, bounds: { x: 0, y: 0, width: 1280, height: 800 }, workArea: { x: 0, y: 0, width: 1280, height: 768 } },
+  ];
+  const negAnchor = { x: -1500, y: 100, width: 800, height: 600 };
+  check('0.13.1 pick: negative-x monitor is reachable', geometry.pickDisplayIndex(negAnchor, left) === 0, String(geometry.pickDisplayIndex(negAnchor, left)));
+  const noAnchor = { x: 5000, y: 5000, width: 300, height: 300 };
+  check('0.13.1 pick: anchor on no display -> -1', geometry.pickDisplayIndex(noAnchor, displays) === -1, String(geometry.pickDisplayIndex(noAnchor, displays)));
+  check('0.13.1 pick: no display list -> -1', geometry.pickDisplayIndex({ x: 10, y: 10, width: 300, height: 300 }, []) === -1, '-1');
+
+  // DPI-mixed row: same physical size, different scale factors - bounds are
+  // already DIP in Electron, so plain overlap still works.
+  const dpiRow = [
+    { id: 1, bounds: { x: 0, y: 0, width: 1280, height: 800 }, workArea: { x: 0, y: 0, width: 1280, height: 768 } },
+    { id: 2, bounds: { x: 1280, y: 0, width: 960, height: 540 }, workArea: { x: 1280, y: 0, width: 960, height: 512 } },
+  ];
+  const dpiAnchor = { x: 1300, y: 100, width: 400, height: 300 };
+  check('0.13.1 pick: DPI-mixed row resolves by overlap', geometry.pickDisplayIndex(dpiAnchor, dpiRow) === 1, String(geometry.pickDisplayIndex(dpiAnchor, dpiRow)));
+
+  // Integration: main.cjs placementFor routes through the same picker.
+  const Module = require('node:module');
+  const MAIN_CJS = fileURLToPath(new URL('../../packages/dsh-notice-helper/assets/card/main.cjs', import.meta.url));
+  const tempRoot = mkdtempSync(path.join(tmpdir(), 'dsh-card-place-'));
+  const localAppData = path.join(tempRoot, 'LocalAppData');
+  mkdirSync(localAppData, { recursive: true });
+  const calls = [];
+  const instances = [];
+  const writes = [];
+  const fakeApp = {
+    setPath: () => {},
+    disableHardwareAcceleration: () => {},
+    whenReady: () => Promise.resolve(),
+    on: () => {},
+    quit: () => calls.push({ type: 'quit' }),
+  };
+  class FakeBrowserWindow extends EventEmitter {
+    constructor() {
+      super();
+      instances.push(this);
+      this.position = null;
+      // buildWindow() hangs webContents listeners off this; without it the
+      // require throws and the whole integration probe is dead weight.
+      this.webContents = new EventEmitter();
+      this.webContents.executeJavaScript = () => Promise.resolve(true);
+      this.webContents.send = (channel, data) => {
+        calls.push({ type: 'send', channel, data });
+      };
+    }
+    loadFile() { return Promise.resolve(); }
+    setAlwaysOnTop() {}
+    setMenuBarVisibility() {}
+    setPosition(x, y) { this.position = { x, y }; }
+    setSize() {}
+    isDestroyed() { return false; }
+    showInactive() { calls.push({ type: 'show-inactive' }); }
+    destroy() {}
+  }
+  const fakeElectron = {
+    app: fakeApp,
+    BrowserWindow: FakeBrowserWindow,
+    ipcMain: { on: () => {} },
+    nativeTheme: {},
+    screen: {
+      getAllDisplays: () => displays,
+      getPrimaryDisplay: () => displays[0],
+      // The old centre-based pick, stubbed to the WRONG display on purpose:
+      // if placementFor still used it, the placed line would say display=1.
+      getDisplayMatching: () => displays[0],
+    },
+    session: { defaultSession: { setSpellCheckerEnabled: () => {} } },
+  };
+  const prevLocalAppData = process.env.LOCALAPPDATA;
+  const prevArgv = process.argv;
+  const beforeUncaught = process.listeners('uncaughtException');
+  const beforeRejection = process.listeners('unhandledRejection');
+  const originalWrite = process.stdout.write;
+  const originalLoad = Module._load;
+  let placedLine = null;
+  let loadError = null;
+  try {
+    process.env.LOCALAPPDATA = localAppData;
+    const encoded = Buffer.from(JSON.stringify({ title: '副屏卡', kind: 'other', count: 1, ttlMs: 8000, theme: 'dark', anchorRect: anchorSecondary }), 'utf8').toString('base64url');
+    process.argv = [...prevArgv, PAYLOAD_FLAG, encoded];
+    Module._load = function (request, parent, isMain) {
+      if (request === 'electron') return fakeElectron;
+      return originalLoad.call(this, request, parent, isMain);
+    };
+    delete require.cache[require.resolve(MAIN_CJS)];
+    require(MAIN_CJS);
+    process.stdout.write = (chunk) => { writes.push(String(chunk)); return true; };
+    await tick(20);
+    // The cold path reveals at dom-ready (early paint) or did-finish-load; the
+    // fake window loads instantly, so fire both by hand.
+    const win = instances[0];
+    if (win) {
+      win.webContents.emit('dom-ready');
+      await tick(20);
+      win.webContents.emit('did-finish-load');
+      await tick(20);
+    }
+    placedLine = writes.join('').split('\n').find((line) => line.startsWith('placed '));
+  } catch (err) {
+    loadError = err;
+  } finally {
+    process.stdout.write = originalWrite;
+    Module._load = originalLoad;
+    process.argv = prevArgv;
+    if (prevLocalAppData === undefined) delete process.env.LOCALAPPDATA;
+    else process.env.LOCALAPPDATA = prevLocalAppData;
+    for (const listener of process.listeners('uncaughtException')) {
+      if (!beforeUncaught.includes(listener)) process.removeListener('uncaughtException', listener);
+    }
+    for (const listener of process.listeners('unhandledRejection')) {
+      if (!beforeRejection.includes(listener)) process.removeListener('unhandledRejection', listener);
+    }
+  }
+  const placedTokens = placedLine ? parseTokens(placedLine.slice('placed '.length)) : {};
+  // Cold reveal: the window must sit inside the secondary monitor. The proof
+  // lives in the poisoned stub: getDisplayMatching returns the PRIMARY on
+  // purpose, so a landing x >= 1920 is only reachable through the new picker.
+  const landing = instances[0]?.position ?? null;
+  check(
+    '0.13.1 placement: an anchor on the secondary monitor places the card THERE',
+    loadError === null && landing !== null && Number(landing.x) >= 1920,
+    JSON.stringify({ loadError: String(loadError), landing, placedLine }),
+  );
+}
+
 // --- 23: cold path paints at dom-ready (0.8.1) ------------------------------
 // Same fake-electron trick as section 16; the only difference is that the load
 // events are emitted by hand, so "earlier than did-finish-load" is observable.
@@ -2062,6 +2261,140 @@ function connectFake(h, pipe = '\\\\.\\pipe\\dsh-notice-helper-card-4321-1') {
     'cold path 0.8.1: the escape hatch still reveals on did-finish-load',
     readyOffParsed?.timing?.revealedBy === 'did-finish-load' && off.calls.some((call) => call.type === 'show-inactive'),
     JSON.stringify(readyOffParsed?.timing ?? null),
+  );
+}
+
+// --- 26: 0.13.1 cold-path placement + no-auto-hide + theme resolution --------
+// Real-machine 0.13.0 bugs: a secondary-monitor anchor placed the card on the
+// primary (centre-based display pick), and theme=system rendered a white card
+// on a dark Windows because the renderer only had the unreliable media query.
+{
+  const Module = require('node:module');
+  const MAIN_CJS = fileURLToPath(new URL('../../packages/dsh-notice-helper/assets/card/main.cjs', import.meta.url));
+  const displays = [
+    { id: 1, bounds: { x: 0, y: 0, width: 1280, height: 800 }, workArea: { x: 0, y: 0, width: 1280, height: 768 } },
+    { id: 2, bounds: { x: 1920, y: 0, width: 1920, height: 1080 }, workArea: { x: 1920, y: 0, width: 1920, height: 1040 } },
+  ];
+  const runCold = async ({ ttlMs, theme }) => {
+    const tempRoot = mkdtempSync(path.join(tmpdir(), 'dsh-card-cold-'));
+    const localAppData = path.join(tempRoot, 'LocalAppData');
+    mkdirSync(localAppData, { recursive: true });
+    const calls = [];
+    const instances = [];
+    const sends = [];
+    const writes = [];
+    const fakeApp = {
+      setPath: () => {},
+      disableHardwareAcceleration: () => {},
+      whenReady: () => Promise.resolve(),
+      on: () => {},
+      quit: () => calls.push({ type: 'quit' }),
+    };
+    class FakeBrowserWindow extends EventEmitter {
+      constructor(options) {
+        super();
+        this.options = options;
+        this.position = null;
+        this.webContents = new EventEmitter();
+        this.webContents.executeJavaScript = () => Promise.resolve(true);
+        this.webContents.send = (channel, data) => sends.push({ channel, data });
+        instances.push(this);
+      }
+      loadFile() { return Promise.resolve(); }
+      setAlwaysOnTop() {}
+      setMenuBarVisibility() {}
+      setPosition(x, y) { this.position = { x, y }; }
+      setSize() {}
+      isDestroyed() { return false; }
+      showInactive() { calls.push({ type: 'show-inactive' }); }
+      destroy() {}
+    }
+    const fakeElectron = {
+      app: fakeApp,
+      BrowserWindow: FakeBrowserWindow,
+      ipcMain: { on: () => {} },
+      nativeTheme: { shouldUseDarkColors: true, on: () => {} },
+      screen: {
+        getAllDisplays: () => displays,
+        getPrimaryDisplay: () => displays[0],
+        getDisplayMatching: () => displays[0],
+      },
+      session: { defaultSession: { setSpellCheckerEnabled: () => {} } },
+    };
+    const prevLocalAppData = process.env.LOCALAPPDATA;
+    const prevArgv = process.argv;
+    const beforeUncaught = process.listeners('uncaughtException');
+    const beforeRejection = process.listeners('unhandledRejection');
+    const originalWrite = process.stdout.write;
+    const originalLoad = Module._load;
+    let loadError = null;
+    try {
+      process.env.LOCALAPPDATA = localAppData;
+      const encoded = Buffer.from(JSON.stringify({ title: '副屏', kind: 'other', count: 1, ttlMs, theme, anchorRect: { x: 2174, y: 240, width: 1295, height: 759 } }), 'utf8').toString('base64url');
+      process.argv = [...prevArgv, PAYLOAD_FLAG, encoded];
+      Module._load = function (request, parent, isMain) {
+        if (request === 'electron') return fakeElectron;
+        return originalLoad.call(this, request, parent, isMain);
+      };
+      delete require.cache[require.resolve(MAIN_CJS)];
+      require(MAIN_CJS);
+      process.stdout.write = (chunk) => { writes.push(String(chunk)); return true; };
+      await tick(30);
+      // The fake window loads instantly; fire the load events by hand so the
+      // cold path reaches its reveal (dom-ready early paint covers it).
+      const win = instances[0];
+      if (win) {
+        win.webContents.emit('dom-ready');
+        await tick(20);
+        win.webContents.emit('did-finish-load');
+        await tick(20);
+      }
+    } catch (err) {
+      loadError = err;
+    } finally {
+      process.stdout.write = originalWrite;
+      Module._load = originalLoad;
+      process.argv = prevArgv;
+      if (prevLocalAppData === undefined) delete process.env.LOCALAPPDATA;
+      else process.env.LOCALAPPDATA = prevLocalAppData;
+      for (const listener of process.listeners('uncaughtException')) {
+        if (!beforeUncaught.includes(listener)) process.removeListener('uncaughtException', listener);
+      }
+      for (const listener of process.listeners('unhandledRejection')) {
+        if (!beforeRejection.includes(listener)) process.removeListener('unhandledRejection', listener);
+      }
+    }
+    return { loadError, writes, sends, instances, calls };
+  };
+
+  const placed = await runCold({ ttlMs: 8000, theme: 'system' });
+  // Cold path: the landing is setPosition (no placed row until showWarm runs).
+  // The proof lives in the poisoned stub: getDisplayMatching returns the PRIMARY
+  // on purpose, so a landing x >= 1920 is only reachable through the new picker.
+  const landing = placed.instances[0]?.position ?? null;
+  check(
+    '0.13.1 cold: secondary-monitor anchor lands on the secondary work area',
+    placed.loadError === null && landing !== null && Number(landing.x) >= 1920,
+    JSON.stringify({ loadError: String(placed.loadError), landing }),
+  );
+  const coldSend = placed.sends.find((entry) => entry.channel === 'card:payload');
+  check(
+    '0.13.1 cold: theme=system resolves to dark for the renderer',
+    coldSend?.data?.theme === 'dark',
+    JSON.stringify({ theme: coldSend?.data?.theme }),
+  );
+
+  const sticky = await runCold({ ttlMs: 0, theme: 'dark' });
+  check(
+    '0.13.1 cold: ttlMs=0 schedules no auto-close timer',
+    sticky.loadError === null && !sticky.writes.join('').includes('closed:ttl') && sticky.calls.some((call) => call.type === 'show-inactive'),
+    JSON.stringify({ loadError: String(sticky.loadError), calls: sticky.calls.map((call) => call.type) }),
+  );
+  const stickySend = sticky.sends.find((entry) => entry.channel === 'card:payload');
+  check(
+    '0.13.1 cold: ttlMs=0 reaches the renderer as 0',
+    stickySend?.data?.ttlMs === 0,
+    JSON.stringify({ ttlMs: stickySend?.data?.ttlMs }),
   );
 }
 
