@@ -31,7 +31,7 @@ import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 import { createPresenter } from './presenter.js';
-import { buildInteractiveField, createCard } from './card.js';
+import { buildInteractiveField, createCard, normalizeShowSnapshot } from './card.js';
 import { createElectronBootstrap } from './bootstrap.js';
 import { createConfigStore, DEFAULTS, SCENARIOS, scenarioForKind, validateSound, clampApprovalTtl, APPROVAL_TTL_DEFAULT_MS } from './config.js';
 import { addCustom, listBuiltins, listCustom, removeCustom } from './sounds.js';
@@ -469,6 +469,45 @@ function install(ctx) {
         if (focus?.ok !== true) card.noteError(`focusWindow: ${focus?.error || 'failed'}`);
         return focus;
       },
+      // 0.14.1 click fallback: the card's outbound hwnd can be null even though
+      // a DSH window exists (the show-time snapshot was stale). The card guard
+      // hands such clicks here via onNoTargetHwnd; re-reading the presenter's
+      // CURRENT target is the second chance that saves the click. `via` names
+      // the fallback in diagnostics; lastClick.hwnd keeps echoing the raw value.
+      onNoTargetHwnd: ({ pid } = {}) => {
+        const currentTarget = presenter.getState().target;
+        const fallbackHwnd =
+          typeof currentTarget?.hwnd === 'number' && Number.isFinite(currentTarget.hwnd) && currentTarget.hwnd > 0
+            ? Math.trunc(currentTarget.hwnd)
+            : null;
+        if (fallbackHwnd === null) {
+          return { ok: false, backend: 'none', via: 'none', returned: false, steps: [], error: 'no-target-hwnd' };
+        }
+        let focus;
+        try {
+          focus = presenter.focusWindow(fallbackHwnd);
+        } catch (err) {
+          focus = { ok: false, backend: 'none', via: 'none', returned: false, steps: [], error: presenter.noteError('focusWindow', err) };
+        }
+        const via = focus?.ok === true ? 'fallback-current-target' : focus?.via ?? 'none';
+        if (focus?.ok === true) {
+          focus = { ...focus, via };
+        } else {
+          focus = { ...focus, via };
+          card.noteError(`focusWindow: ${focus?.error || 'failed'}`);
+        }
+        return focus;
+      },
+      // 0.14.0: graceful close on click - post WM_CLOSE to the card window so
+      // the Electron main destroys it immediately (no corpse window while the
+      // killed process unwinds). card.js falls back to kill() after 200ms.
+      onCloseGraceful: ({ hwnd }) => {
+        try {
+          return presenter.closeWindowGracefully(hwnd);
+        } catch (err) {
+          return { ok: false, sent: false, error: presenter.noteError('closeWindowGracefully', err) };
+        }
+      },
     });
   }
 
@@ -605,29 +644,50 @@ function install(ctx) {
    * The page view is only a work area (the screen DSH is on), never window
    * bounds, but it is enough to keep the card on the right monitor when the
    * native probe is unavailable. checkAnchor stays in the card process.
+   *
+   * 0.14.0 diagnostics: every stage's verdict rides along in `anchorTrace`
+   * (old contract fields unchanged), so a wrong-screen / no-anchor card can be
+   * explained from /status.card.lastCard.showSnapshot alone - real machine
+   * 0.14.0 showed only the final 'none', which cannot separate "no target" from
+   * "stale hwnd" from "koffi down".
    */
   const resolveAnchor = (payload, target) => {
     let anchorRect = null;
     let anchorSource = 'none';
-    try {
-      if (target?.hwnd) {
-        const bounds = presenter.windowBounds(target.hwnd);
-        anchorSource = typeof bounds?.source === 'string' ? bounds.source : 'none';
-        if (bounds.ok === true && bounds.rect) anchorRect = bounds.rect;
-        else anchorSource = 'none';
+    const anchorTrace = [];
+    if (target?.hwnd) {
+      let bounds = null;
+      try {
+        bounds = presenter.windowBounds(target.hwnd);
+      } catch (err) {
+        anchorTrace.push({ stage: 'native-hwnd', source: null, error: presenter.noteError('windowBounds', err) });
       }
-    } catch (err) {
-      anchorSource = 'none';
-      history.lastError = presenter.noteError('windowBounds', err);
+      if (bounds) {
+        const source = typeof bounds?.source === 'string' ? bounds.source : 'none';
+        anchorTrace.push({ stage: 'native-hwnd', source, error: bounds.ok === true ? null : bounds.error ?? 'window-bounds-unavailable' });
+        if (bounds.ok === true && bounds.rect) {
+          anchorRect = bounds.rect;
+          anchorSource = source;
+        } else {
+          anchorSource = 'none';
+        }
+      } else {
+        anchorSource = 'none';
+      }
+    } else {
+      anchorTrace.push({ stage: 'native-hwnd', source: null, error: 'no-target' });
     }
     if (!anchorRect) {
       const viewRect = pageViewRect(payload.view);
       if (viewRect) {
         anchorRect = viewRect;
         anchorSource = 'page-view';
+        anchorTrace.push({ stage: 'page-view', source: 'page-view', error: null });
+      } else {
+        anchorTrace.push({ stage: 'page-view', source: null, error: 'no-view-rect' });
       }
     }
-    return { anchorRect, anchorSource };
+    return { anchorRect, anchorSource, anchorTrace };
   };
 
   const recordPageReport = (payload) => {
@@ -921,8 +981,14 @@ function install(ctx) {
     // the resident card already on screen keeps the theme it launched with.
     const cardTheme = resolveCardTheme(payload.theme, stored.card.theme);
     const sessionId = payload.sessionId ?? null;
-    const target = presenter.getState().target;
-    const { anchorRect, anchorSource } = resolveAnchor(payload, target);
+    // 0.14.1: pre-flash snapshot - the merge-window early exit below must NOT
+    // flash, so it judges with the stale value. If we get past that gate, this
+    // target is re-read after presenter.flash (the flash is what populates
+    // state.target via pickNativeWindow) and every show-time use below runs on
+    // the refreshed value. anchor* stay re-assignable: the post-flash refresh
+    // recomputes them for the same target that card.show will aim at.
+    let target = presenter.getState().target;
+    let { anchorRect, anchorSource, anchorTrace } = resolveAnchor(payload, target);
     const title = payload.title ?? target?.title ?? 'DeepSeek Harness';
     const bodyText = payload.body ?? KIND_BODY[payload.kind] ?? KIND_BODY.other;
     // 0.13.0 interactive card (design §9.3): the host decides which kinds are
@@ -952,8 +1018,18 @@ function install(ctx) {
         payload.kind === 'approval' || payload.kind === 'plan-review'
           ? current.approvalTtlMs.value
           : current.ttlMs.value,
+      // 0.14.0: the raw sessionId rides along so a click can navigate DSH to
+      // this session. The renderer never sees it (no payload schema change).
+      sessionId: sessionId ?? null,
       theme: cardTheme,
       themeSource: payload.themeSource ?? null,
+      // 0.14.0 diagnostics: freeze the show-time facts (raw payload hwnd,
+      // presenter target snapshot, per-stage anchor verdict) into the card so a
+      // later bad click / wrong screen can be explained from /status alone.
+      // 0.14.1: built through normalizeShowSnapshot so the frozen snapshot is
+      // byte-identical to what card.js stores for /status (hints.target /
+      // hints.anchorTrace arrive refreshed after the post-flash re-read below).
+      showSnapshot: normalizeShowSnapshot(payload, { target, anchorTrace }),
       ...(interactive ? { interactive } : {}),
       ...(stackCount >= 2 ? { stackCount } : {}),
     };
@@ -1029,7 +1105,29 @@ function install(ctx) {
     } else {
       flash = await presenter.flash(true);
     }
-
+    // 0.14.1 target refresh: presenter.flash -> pickNativeWindow is what
+    // WRITES state.target, so the snapshot taken before the flash was stale
+    // (null on the first event after a host restart -> payload hwnd null ->
+    // clicks answered 'no-target-hwnd'). Re-read here; flashDisabled keeps the
+    // pre-flash value on purpose - no flash means no new pick, and the merge
+    // early-exit above must never flash just to refresh a snapshot.
+    if (!flashDisabled) {
+      target = presenter.getState().target;
+      // The anchor belongs to the target: recompute so anchorRect/anchorSource
+      // and the frozen anchorTrace describe the same window that card.show aims at.
+      const refreshed = resolveAnchor(payload, target);
+      anchorRect = refreshed.anchorRect;
+      anchorSource = refreshed.anchorSource;
+      anchorTrace.splice(0, anchorTrace.length, ...refreshed.anchorTrace);
+      // cardFields was assembled from the pre-flash snapshot (the merge-window
+      // early exit above needs it before any flash); re-point the target-derived
+      // fields so the payload actually sent to card.show carries the refreshed
+      // window, not the stale one.
+      cardFields.hwnd = target?.hwnd ?? null;
+      cardFields.anchorRect = anchorRect;
+      cardFields.anchorSource = anchorSource;
+      cardFields.showSnapshot = normalizeShowSnapshot(payload, { target, anchorTrace });
+    }
     // Sound is fired and forgotten on purpose: a slow renderer must not block.
     let sound;
     if (current.sound.value !== true) {
@@ -1051,7 +1149,10 @@ function install(ctx) {
 
     let cardResult = { spawned: false, reason: 'card-error' };
     try {
-      cardResult = card.show(cardFields, { targetHwnd: target?.hwnd ?? null, foregroundHwnd });
+      // 0.14.1: hints carry `target` + `anchorTrace` so card.js freezes the SAME
+      // snapshot into lastCard.showSnapshot that the payload already holds
+      // ("snapshot = what was sent" holds for /status too, not just the wire).
+      cardResult = card.show(cardFields, { targetHwnd: target?.hwnd ?? null, foregroundHwnd, target, anchorTrace });
     } catch (err) {
       history.lastError = presenter.noteError('card', err);
     }
@@ -1222,7 +1323,7 @@ function install(ctx) {
       history.lastError = presenter.noteError('foregroundWindow', err);
     }
 
-    const { anchorRect, anchorSource } = resolveAnchor(payload, target);
+    const { anchorRect, anchorSource, anchorTrace } = resolveAnchor(payload, target);
 
     let cardResult = { spawned: false, reason: 'card-error' };
     try {
@@ -1237,10 +1338,18 @@ function install(ctx) {
           anchorRect,
           anchorSource,
           ttlMs: current.ttlMs.value,
+          // 0.14.0: click-to-session needs the id even for completion cards.
+          sessionId,
           theme: cardTheme,
           themeSource: payload.themeSource ?? null,
+          // 0.14.0 diagnostics, same contract as handleAttention.
+          // 0.14.1: built through normalizeShowSnapshot so the frozen snapshot is
+          // byte-identical to what card.js stores for /status (hints.target /
+          // hints.anchorTrace arrive here; this path already snapshots AFTER the
+          // flash, so only the hints contract needed fixing).
+          showSnapshot: normalizeShowSnapshot(payload, { target, anchorTrace }),
         },
-        { targetHwnd: target?.hwnd ?? null, foregroundHwnd },
+        { targetHwnd: target?.hwnd ?? null, foregroundHwnd, target, anchorTrace },
       );
     } catch (err) {
       history.lastError = presenter.noteError('card', err);

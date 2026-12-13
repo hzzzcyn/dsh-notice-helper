@@ -6,13 +6,17 @@ export function createPresenter({ log = () => {} } = {}) {
 
   const state = {
     // `hwnd` matters since 0.7.0: the router only asks for an anchor when the target has one.
-    target: { id: 1, hwnd: cfg().targetHwnd ?? 4242, title: 'stub-window', reason: 'focused', at: Date.now() },
+    // 0.14.1: `targetNull` stages "no window focused yet" (first event after a restart).
+    target:
+      cfg().targetNull === true
+        ? null
+        : { id: 1, hwnd: cfg().targetHwnd ?? 4242, title: 'stub-window', reason: 'focused', at: Date.now() },
     lastFlash: null,
     lastSound: null,
     lastError: null,
   };
 
-  return {
+  const api = {
     uptimeSeconds: () => 1,
     electronStatus: () => ({
       available: cfg().electronAvailable !== false,
@@ -39,6 +43,11 @@ export function createPresenter({ log = () => {} } = {}) {
     }),
     async flash(on) {
       calls.flashes.push(on);
+      // 0.14.1: `targetAfterFlash` stages the pick succeeding during the flash -
+      // the real presenter WRITES state.target inside flash -> pickNativeWindow.
+      if (cfg().targetAfterFlash !== undefined) {
+        state.target = { id: 2, hwnd: cfg().targetAfterFlash, title: 'stub-window', reason: 'flash-pick', at: Date.now() };
+      }
       const ok = cfg().flashOk !== false;
       const result = {
         ok,
@@ -95,6 +104,10 @@ export function createPresenter({ log = () => {} } = {}) {
       };
     },
     getState: () => ({ ...state }),
+    // 0.14.1: lets a sim stage an explicit target (or clear it with null) mid-test.
+    setTarget(t) {
+      state.target = t;
+    },
     noteError(where, err) {
       const text = `${where}: ${err && err.message ? err.message : String(err)}`;
       state.lastError = text;
@@ -106,4 +119,10 @@ export function createPresenter({ log = () => {} } = {}) {
       return text;
     },
   };
+  // 0.14.1: latest instance registry - the sim reaches the live controller the
+  // way index.js does (through this returned object), e.g. to clear state.target
+  // between scenarios to stage "first event after restart".
+  globalThis.__presenterStubInstances = globalThis.__presenterStubInstances ?? [];
+  globalThis.__presenterStubInstances.push(api);
+  return api;
 }

@@ -177,6 +177,10 @@ export function createPrewarm(options = {}) {
     enabled = true,
     timers = defaultTimers,
     onLine = null,
+    // 0.14.2: (info) => void - the resident process died (any reason). card.js
+    // uses it to keep /status.card.lastCard honest while the record itself is
+    // already gone.
+    onResidentExit = null,
   } = options;
 
   let enabledFlag = enabled !== false;
@@ -224,6 +228,15 @@ export function createPrewarm(options = {}) {
     idleExitAt = now() + idleMs;
     idleTimer = timers.set(() => {
       idleTimer = null;
+      // 0.14.2: a card the user can still SEE must never be reclaimed by the
+      // idle clock (real machine 2026-12-09: an approval card with ttlMs=0 —
+      // which by contract never auto-hides — was killed mid-read when the
+      // idle timer elapsed). Defer instead: re-arm from now; the moment the
+      // card reports `hidden` the countdown resumes for real.
+      if (record.visible === true) {
+        bumpIdle(record);
+        return;
+      }
       kill('idle');
     }, Math.max(1, idleMs));
   }
@@ -234,6 +247,27 @@ export function createPrewarm(options = {}) {
       onLine(line, record);
     } catch (err) {
       noteError(`prewarm line handler: ${errText(err)}`);
+    }
+  }
+
+  /**
+   * 0.14.2: one hook for "the resident process is gone". Fired from the exit
+   * handler (and the spawn-error handler) with a plain snapshot so card.js can
+   * mark its own diagnostics without reaching into this record later.
+   */
+  function emitResidentExit(record) {
+    if (typeof onResidentExit !== 'function') return;
+    try {
+      onResidentExit({
+        pid: record.pid ?? null,
+        pipe: record.pipe ?? null,
+        seq: record.seq ?? null,
+        wasReady: record.ready === true,
+        visible: record.visible === true,
+        reason: record.closedReason ?? null,
+      });
+    } catch (err) {
+      noteError(`prewarm resident exit handler: ${errText(err)}`);
     }
   }
 
@@ -303,6 +337,18 @@ export function createPrewarm(options = {}) {
     if (line.startsWith('shown')) {
       shownCount += 1;
       record.shown = { at: now(), ...parseTokens(line.slice('shown'.length)) };
+      // 0.14.2: the card is on screen - the idle reclaimer must wait.
+      record.visible = true;
+    }
+
+    if (line.startsWith('hidden')) {
+      // 0.14.2 `hidden reason=<ttl|clear|click|close|...>`: the window is gone
+      // (0.11.0 D3 protocol line, now really emitted by main.cjs). The card is
+      // no longer visible, so the idle countdown runs again from this point.
+      record.visible = false;
+      if (resident === record) {
+        bumpIdle(record);
+      }
     }
 
     emit(line, record);
@@ -334,6 +380,7 @@ export function createPrewarm(options = {}) {
       clearIdle();
       clearRecordTimers(record);
       closeSocket(record);
+      emitResidentExit(record);
       noteError(`prewarm process error: ${errText(err)}`);
     });
 
@@ -352,6 +399,7 @@ export function createPrewarm(options = {}) {
       // 0.13.1: keep the reason after the record itself is gone - /status must
       // be able to explain a prewarm.mode='off' (real-machine item 5).
       lastExitReason = record.closedReason;
+      emitResidentExit(record);
       if (!wasReady && !deliberate) {
         const tail = record.stderr ? `: ${record.stderr.slice(-300)}` : '';
         noteError(`prewarm exited before ready (code ${code ?? 'null'}${signal ? `, signal ${signal}` : ''})${tail}`);
@@ -493,6 +541,9 @@ export function createPrewarm(options = {}) {
       shown: null,
       payload: null,
       lastSentAt: null,
+      // 0.14.2: whether the card window is on screen right now ('shown' sets
+      // it, 'hidden' clears it, and the idle reclaimer reads it).
+      visible: false,
       closing: false,
       closedReason: null,
       pipeBroken: false,

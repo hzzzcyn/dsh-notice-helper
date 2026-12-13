@@ -8,6 +8,9 @@ logs/
 # internal dev-agent config (not part of the plugin)
 .agents/
 
+# internal session handoff archive (local paths / session ids — never publish)
+PROJECT-SUMMARY.md
+
 # editor / user files
 *.user
 *.suo

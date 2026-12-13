@@ -92,6 +92,9 @@ const SOUND_FLAGS = SND_FILENAME | SND_ASYNC | SND_NODEFAULT;
 // user32!ShowWindow command: restore a minimized window to its normal size and
 // position without maximizing it.
 const SW_RESTORE = 9;
+// user32!ShowWindow command: make a hidden (tray-minimized) window visible.
+// SW_RESTORE is a no-op for a window Electron hid with hide(); SW_SHOW is not.
+const SW_SHOW = 5;
 // user32!GetSystemMetrics indices for the virtual screen (the bounding box of
 // every monitor). Used to tell "somewhere on some screen" from "off-screen
 // sentinel" without pulling in the display enumeration API.
@@ -269,6 +272,10 @@ function buildNativeBackend(koffi, koffiPath) {
   const AttachThreadInput = user32.func('bool __stdcall AttachThreadInput(uint32 idAttach, uint32 idAttachTo, int fAttach)');
   const SwitchToThisWindow = user32.func('void __stdcall SwitchToThisWindow(intptr_t hWnd, int fAltTab)');
   const GetSystemMetrics = user32.func('int __stdcall GetSystemMetrics(int nIndex)');
+  // 0.14.0: graceful click close - ask the card window to close itself
+  // (WM_CLOSE = 0x0010) instead of killing the process and leaving a corpse
+  // window hovering until the OS reaps it. Posted, never waits.
+  const PostMessageW = user32.func('bool __stdcall PostMessageW(intptr_t hWnd, uint32 Msg, intptr_t wParam, intptr_t lParam)');
 
   // Unique type name: koffi type names are process-global and other plugins may
   // already have registered their own types.
@@ -503,7 +510,8 @@ function buildNativeBackend(koffi, koffiPath) {
    * 5. Judge by `GetForegroundWindow()`, never by a BOOL return alone (D6).
    *
    * `via` names the step that worked ('restore+setforeground' | 'setforeground'
-   * | 'attach-input' | 'switch-to-this' | 'none'). `steps` is forensic detail for
+   * | 'attach-input' | 'switch-to-this' | 'none'; a hidden window also gets a
+   * 'show+' prefix, e.g. 'show+setforeground'). `steps` is forensic detail for
    * /status.card.lastClick.focus; nothing here throws.
    */
   function focus(hwnd) {
@@ -530,6 +538,21 @@ function buildNativeBackend(koffi, koffiPath) {
       }
     }
 
+    // Step 1.5: a tray-minimized DSH is hidden (IsWindowVisible=false), not
+    // iconic. SW_RESTORE does nothing for it; SW_SHOW makes it a real window
+    // before the activation steps below try to foreground it.
+    let shown = false;
+    try {
+      if (IsWindowVisible(hwnd) === false) {
+        ShowWindow(hwnd, SW_SHOW);
+        shown = true;
+        steps.push('show');
+      }
+    } catch (err) {
+      steps.push(`show-threw(${errText(err)})`);
+    }
+    const withShow = (via) => (shown ? `show+${via}` : via);
+
     // Step 2: plain activation. Its BOOL is advisory (D6), but a TRUE is a
     // reliable enough success signal to stop here.
     let returned = null;
@@ -539,7 +562,7 @@ function buildNativeBackend(koffi, koffiPath) {
     } catch (err) {
       steps.push(`setforeground-threw(${errText(err)})`);
     }
-    if (returned === true) return succeeded(iconic ? 'restore+setforeground' : 'setforeground');
+    if (returned === true) return succeeded(withShow(iconic ? 'restore+setforeground' : 'setforeground'));
 
     // Step 3: borrow the foreground thread's input queue.
     const attach = { attached: false, error: null };
@@ -581,7 +604,7 @@ function buildNativeBackend(koffi, koffiPath) {
     } catch (err) {
       attach.error = `attach-input threw: ${errText(err)}`;
     }
-    if (attachReturned === true) return succeeded('attach-input', { attach });
+    if (attachReturned === true) return succeeded(withShow('attach-input'), { attach });
     steps.push(`attach-input-failed(${attach.error || 'no-confirmation'})`);
 
     // Step 4: last resort. SwitchToThisWindow returns void, so step 5 decides.
@@ -601,7 +624,7 @@ function buildNativeBackend(koffi, koffiPath) {
       verifiedHwnd = null;
     }
     if (switchError === null && safeNumber(verifiedHwnd) === hwnd) {
-      return succeeded('switch-to-this', { attach, verified: 'foreground-hwnd' });
+      return succeeded(withShow('switch-to-this'), { attach, verified: 'foreground-hwnd' });
     }
     return refused(
       switchError ?? `no step confirmed focus (foreground hwnd ${verifiedHwnd === null ? 'null' : verifiedHwnd}, foreground lock)`,
@@ -1498,6 +1521,34 @@ export function createPresenter({ log = () => {}, electronLoader, koffiLoader, s
     };
   }
 
+  /**
+   * 0.14.0: ask a window to close itself (WM_CLOSE). Used for the graceful
+   * click close of a cold card: the Electron main owns its own quit animation
+   * and exits, destroying the window immediately - proc.kill() alone leaves a
+   * corpse window on screen until the process unwinds. Best effort: a FALSE
+   * return or a missing backend is a `{ ok:false }` answer, never a throw; the
+   * card falls back to kill() either way.
+   */
+  function closeWindowGracefully(hwnd) {
+    const id = safeNumber(hwnd);
+    if (id === null || id <= 0) {
+      return { ok: false, sent: false, error: 'bad-hwnd' };
+    }
+    const backend = getNative();
+    if (!backend) {
+      return { ok: false, sent: false, error: nativeError || 'koffi-unavailable' };
+    }
+    try {
+      // WM_CLOSE = 0x0010; wParam/lParam unused.
+      const sent = backend.postClose(id, 0x0010) === true;
+      return sent
+        ? { ok: true, sent: true, error: null }
+        : { ok: false, sent: false, error: `PostMessageW returned false (errno ${lastErrno()})` };
+    } catch (err) {
+      return { ok: false, sent: false, error: `PostMessageW threw: ${errText(err)}` };
+    }
+  }
+
   return {
     /** Milliseconds since the presenter was created (used for /status.uptimeSeconds). */
     uptimeSeconds: () => Math.max(0, Math.round((Date.now() - createdAt) / 1000)),
@@ -1512,6 +1563,7 @@ export function createPresenter({ log = () => {}, electronLoader, koffiLoader, s
     foregroundWindow,
     windowBounds,
     focusWindow,
+    closeWindowGracefully,
     getState: () => ({ ...state }),
     noteError,
   };

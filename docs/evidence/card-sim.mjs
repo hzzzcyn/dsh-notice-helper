@@ -337,7 +337,7 @@ function makeCard(overrides = {}) {
       },
     },
   });
-  card.show({ title: 'x', hwnd: 4242 }, { targetHwnd: 4242, foregroundHwnd: 1 });
+  card.show({ title: 'x', hwnd: 4242, sessionId: 'sess-click-1' }, { targetHwnd: 4242, foregroundHwnd: 1 });
   await tick(3);
   const child = fake.children[0];
   child.stdout.write('click\n');
@@ -345,8 +345,136 @@ function makeCard(overrides = {}) {
 
   check('click: callback receives hwnd + pid', calls.length === 1 && calls[0].hwnd === 4242 && calls[0].pid === child.pid, JSON.stringify(calls));
   check('click: lastClick records click + focus result', card.status().lastClick?.action === 'click' && card.status().lastClick?.focus?.ok === true, JSON.stringify(card.status().lastClick));
+  check('click: lastClick carries the shown card sessionId (0.14.0)', card.status().lastClick?.sessionId === 'sess-click-1', JSON.stringify(card.status().lastClick));
+  check('click: lastClick echoes the raw hwnd at top level (0.14.0)', card.status().lastClick?.hwnd === 4242, JSON.stringify(card.status().lastClick));
+  check('click: cardEcho.hwnd carries the post-normalize hwnd (0.14.0)', card.status().lastCard?.hwnd === 4242, JSON.stringify(card.status().lastCard));
+  check(
+    'click: showSnapshot records raw payload hwnd + presenter target (0.14.0)',
+    card.status().lastCard?.showSnapshot?.payloadHwnd === 4242 &&
+      card.status().lastCard?.showSnapshot?.payloadHwndType === 'number' &&
+      card.status().lastCard?.showSnapshot?.target === null &&
+      Array.isArray(card.status().lastCard?.showSnapshot?.anchorTrace),
+    JSON.stringify(card.status().lastCard?.showSnapshot),
+  );
   check('click: card is killed after focusing', child.killed === true && card.status().lastCard?.alive === false, JSON.stringify(card.status().lastCard));
   card.dispose();
+
+  // 0.14.0 defense: a card without a usable hwnd must never feed null into
+  // onClick (that used to answer the useless 'bad-hwnd'); the click is written
+  // with error='no-target-hwnd' and the raw value echoed instead.
+  const noHwnd = makeCard({
+    options: {
+      onClick: (info) => {
+        noHwndCalls.push(info);
+        return { ok: true, backend: 'native', returned: true, error: null };
+      },
+    },
+  });
+  const noHwndCalls = [];
+  noHwnd.card.show({ title: 'x', sessionId: 'sess-nohwnd' }, { foregroundHwnd: 1 });
+  await tick(3);
+  noHwnd.fake.children[0].stdout.write('click\n');
+  await tick(5);
+  check(
+    'click: a card without hwnd answers no-target-hwnd and never calls onClick (0.14.0)',
+    noHwndCalls.length === 0 &&
+      noHwnd.card.status().lastClick?.action === 'click' &&
+      noHwnd.card.status().lastClick?.focus?.ok === false &&
+      noHwnd.card.status().lastClick?.focus?.error === 'no-target-hwnd' &&
+      noHwnd.card.status().lastClick?.focus?.hwnd === null &&
+      noHwnd.card.status().lastClick?.hwnd === null &&
+      noHwnd.card.status().lastClick?.sessionId === 'sess-nohwnd',
+    JSON.stringify(noHwnd.card.status().lastClick),
+  );
+  check(
+    'click: a no-hwnd card still records its echo and snapshot (0.14.0)',
+    noHwnd.card.status().lastCard?.hwnd === null &&
+      noHwnd.card.status().lastCard?.showSnapshot?.payloadHwnd === null &&
+      noHwnd.card.status().lastCard?.alive === false &&
+      noHwnd.card.status().lastCard?.closedReason === 'click',
+    JSON.stringify({ hwnd: noHwnd.card.status().lastCard?.hwnd, snap: noHwnd.card.status().lastCard?.showSnapshot, lastCard: noHwnd.card.status().lastCard }),
+  );
+  noHwnd.card.dispose();
+
+  // 0.14.1 click fallback: when the host injects onNoTargetHwnd, a click whose
+  // hwnd is unusable goes to the fallback FIRST (it re-reads the presenter's
+  // CURRENT target inside index.js); the 'no-target-hwnd' guard only answers
+  // when the fallback also fails. lastClick.hwnd keeps echoing the raw payload.
+  const fbSavedClicks = [];
+  const fbSavedFallbacks = [];
+  const fbSaved = makeCard({
+    options: {
+      onClick: (info) => {
+        fbSavedClicks.push(info);
+        return { ok: true, backend: 'native', returned: true, error: null };
+      },
+      onNoTargetHwnd: (info) => {
+        fbSavedFallbacks.push(info);
+        return { ok: true, backend: 'native', via: 'fallback-current-target', returned: true, error: null };
+      },
+    },
+  });
+  fbSaved.card.show({ title: 'x', sessionId: 'sess-fallback' }, { foregroundHwnd: 1 });
+  await tick(3);
+  fbSaved.fake.children[0].stdout.write('click\n');
+  await tick(5);
+  check(
+    'click: an unusable hwnd goes to the onNoTargetHwnd fallback instead of the dead-end (0.14.1)',
+    fbSavedFallbacks.length === 1 &&
+      fbSavedClicks.length === 0 &&
+      fbSaved.card.status().lastClick?.focus?.ok === true &&
+      fbSaved.card.status().lastClick?.focus?.via === 'fallback-current-target' &&
+      fbSaved.card.status().lastClick?.hwnd === null &&
+      fbSaved.card.status().lastClick?.sessionId === 'sess-fallback' &&
+      fbSaved.card.status().lastCard?.closedReason === 'click',
+    JSON.stringify({ fallbacks: fbSavedFallbacks, lastClick: fbSaved.card.status().lastClick }),
+  );
+  fbSaved.card.dispose();
+
+  const fbFail = makeCard({
+    options: {
+      onClick: () => {
+        throw new Error('onClick must not run for an unusable hwnd');
+      },
+      onNoTargetHwnd: () => ({ ok: false, backend: 'none', via: 'none', returned: false, steps: [], error: 'no-target-hwnd' }),
+    },
+  });
+  fbFail.card.show({ title: 'x', sessionId: 'sess-fb-fail' }, { foregroundHwnd: 1 });
+  await tick(3);
+  fbFail.fake.children[0].stdout.write('click\n');
+  await tick(5);
+  check(
+    'click: a failed fallback still answers no-target-hwnd with the raw echo (0.14.1)',
+    fbFail.card.status().lastClick?.focus?.ok === false &&
+      fbFail.card.status().lastClick?.focus?.error === 'no-target-hwnd' &&
+      fbFail.card.status().lastClick?.hwnd === null &&
+      fbFail.card.status().lastCard?.alive === false,
+    JSON.stringify(fbFail.card.status().lastClick),
+  );
+  fbFail.card.dispose();
+
+  const fbThrow = makeCard({
+    options: {
+      onClick: () => {
+        throw new Error('onClick must not run for an unusable hwnd');
+      },
+      onNoTargetHwnd: () => {
+        throw new Error('fallback exploded');
+      },
+    },
+  });
+  fbThrow.card.show({ title: 'x', sessionId: 'sess-fb-throw' }, { foregroundHwnd: 1 });
+  await tick(3);
+  fbThrow.fake.children[0].stdout.write('click\n');
+  await tick(5);
+  check(
+    'click: a throwing fallback degrades to a failed focus, never a crash (0.14.1)',
+    fbThrow.card.status().lastClick?.focus?.ok === false &&
+      String(fbThrow.card.status().lastClick?.focus?.error ?? '').includes('fallback exploded') &&
+      fbThrow.card.status().lastClick?.hwnd === null,
+    JSON.stringify(fbThrow.card.status().lastClick),
+  );
+  fbThrow.card.dispose();
 
   const throwing = makeCard({
     options: {
@@ -367,6 +495,61 @@ function makeCard(overrides = {}) {
     JSON.stringify({ click: throwing.card.status().lastClick, error: throwing.card.status().lastError }),
   );
   throwing.card.dispose();
+
+  // 0.14.0 graceful click-close: with onCloseGraceful wired, a click first
+  // posts WM_CLOSE (through the presenter) and only kills after the grace
+  // window; the card's own exit cancels the pending kill.
+  const gracefulCalls = [];
+  const graceful = makeCard({
+    options: {
+      gracefulCloseMs: 30,
+      onCloseGraceful: (info) => {
+        gracefulCalls.push(info);
+        return { sent: true, hwnd: info.hwnd };
+      },
+    },
+  });
+  graceful.card.show({ title: 'x', hwnd: 5150 }, { targetHwnd: 5150 });
+  await tick(3);
+  // record.hwnd only comes from the card's own placed line (0.14.0).
+  graceful.fake.children[0].stdout.write('placed anchor=fallback display=null index=null count=0 hwnd=5150 x=10 y=10 w=360 h=120\n');
+  await tick(2);
+  graceful.fake.children[0].stdout.write('click\n');
+  await tick(2);
+  check(
+    'click: graceful close posts WM_CLOSE and defers the kill (0.14.0)',
+    gracefulCalls.length === 1 && gracefulCalls[0].hwnd === 5150 && gracefulCalls[0].pid === graceful.fake.children[0].pid && graceful.fake.children[0].killed === false && graceful.card.status().lastClick?.hwnd === 5150,
+    JSON.stringify({ gracefulCalls, click: graceful.card.status().lastClick, killed: graceful.fake.children[0].killed }),
+  );
+  // The card exits on its own: the pending kill must be cancelled, not fired.
+  graceful.fake.children[0].emit('exit', 0, null);
+  await tick(3);
+  check(
+    'click: the card exiting itself cancels the pending graceful kill (0.14.0)',
+    graceful.fake.children[0].killed === false && graceful.card.status().lastCard?.gracefulClose === true,
+    JSON.stringify({ killed: graceful.fake.children[0].killed, lastCard: graceful.card.status().lastCard }),
+  );
+  graceful.card.dispose();
+
+  // A graceful that reports failure (WM_CLOSE not posted) keeps the immediate
+  // kill - behavior is never worse than 0.13.x.
+  const gracefulRefused = makeCard({
+    options: {
+      onCloseGraceful: () => ({ sent: false }),
+    },
+  });
+  gracefulRefused.card.show({ title: 'x', hwnd: 5151 }, { targetHwnd: 5151 });
+  await tick(3);
+  gracefulRefused.fake.children[0].stdout.write('placed anchor=fallback display=null index=null count=0 hwnd=5151 x=10 y=10 w=360 h=120\n');
+  await tick(2);
+  gracefulRefused.fake.children[0].stdout.write('click\n');
+  await tick(3);
+  check(
+    'click: a refused graceful close falls straight back to kill (0.14.0)',
+    gracefulRefused.fake.children[0].killed === true && gracefulRefused.card.status().lastCard?.gracefulClose === undefined,
+    JSON.stringify({ killed: gracefulRefused.fake.children[0].killed, lastCard: gracefulRefused.card.status().lastCard }),
+  );
+  gracefulRefused.card.dispose();
 }
 
 // --- 10: close line ---------------------------------------------------------
@@ -379,6 +562,24 @@ function makeCard(overrides = {}) {
   await tick(5);
   check('close line: kills the child and records the action', child.killed === true && card.status().lastClick?.action === 'close', JSON.stringify(card.status().lastClick));
   card.dispose();
+
+  // 0.14.0: the close line also echoes the card's sessionId; a card shown
+  // without one records sessionId: null instead of the previous card's value.
+  const withSession = makeCard();
+  withSession.card.show({ title: 'x', sessionId: 'sess-close-1' });
+  await tick(3);
+  withSession.fake.children[0].stdout.write('close\n');
+  await tick(5);
+  check('close line: lastClick carries the shown sessionId', withSession.card.status().lastClick?.sessionId === 'sess-close-1', JSON.stringify(withSession.card.status().lastClick));
+  withSession.card.dispose();
+
+  const withoutSession = makeCard();
+  withoutSession.card.show({ title: 'x' });
+  await tick(3);
+  withoutSession.fake.children[0].stdout.write('close\n');
+  await tick(5);
+  check('close line: no sessionId on show records null, not a stale one', withoutSession.card.status().lastClick?.sessionId === null, JSON.stringify(withoutSession.card.status().lastClick));
+  withoutSession.card.dispose();
 }
 
 // --- 11: stderr keeps only the last 4 KiB -----------------------------------
@@ -949,6 +1150,22 @@ function connectFake(h, pipe = '\\\\.\\pipe\\dsh-notice-helper-card-4321-1') {
 
   // Idle exit: the timer kills the child after the grace period.
   check('prewarm: idle timer is armed with the idle span', h.pending().some((entry) => entry.ms === 1000), JSON.stringify(h.pending().map((e) => e.ms)));
+  // 0.14.2: the card is on screen (shown -> visible=true), so the idle timer
+  // must NOT reclaim it. The real card hides by ttl first (main.cjs now emits
+  // `hidden reason=ttl`), which clears visible and re-arms the countdown.
+  h.clock.now = 2501;
+  const firedIdleWhileShown = h.fire((entry) => entry.ms === 1000);
+  check(
+    '0.14.2 the idle timer spares a shown (visible) card',
+    firedIdleWhileShown === true && h.child().killed === false && h.prewarm.status().alive === true,
+    JSON.stringify({ firedIdleWhileShown, killed: h.child().killed, alive: h.prewarm.status().alive }),
+  );
+  h.say('hidden reason=ttl');
+  check(
+    '0.14.2 a hidden line clears visible and re-arms the idle countdown',
+    h.pending().some((entry) => entry.ms === 1000) && h.prewarm.status().idleExitAt === 3501,
+    JSON.stringify({ pending: h.pending().map((e) => e.ms), idleExitAt: h.prewarm.status().idleExitAt }),
+  );
   const firedIdle = h.fire((entry) => entry.ms === 1000);
   check('prewarm: idle timer fires', firedIdle === true, String(firedIdle));
   check('prewarm: idle exit asks the child to shut down first', socket.written.includes('"op":"shutdown"'), socket.written.slice(-80));
@@ -1471,7 +1688,7 @@ function connectFake(h, pipe = '\\\\.\\pipe\\dsh-notice-helper-card-4321-1') {
 
 // --- 21d: host-side answer plumbing (buildInteractiveField / answered line) --
 {
-  const { buildInteractiveField, parseAnsweredLine } = await import('../../packages/dsh-notice-helper/lib/card.js');
+  const { buildInteractiveField, parseAnsweredLine, normalizeSessionId } = await import('../../packages/dsh-notice-helper/lib/card.js');
 
   const approval = buildInteractiveField('approval', null);
   check('0.13.0 host whitelist: approval actions [allow, reject]', JSON.stringify(approval) === JSON.stringify({ actions: ['allow', 'reject'] }), JSON.stringify(approval));
@@ -1482,6 +1699,12 @@ function connectFake(h, pipe = '\\\\.\\pipe\\dsh-notice-helper-card-4321-1') {
   check('0.13.0 host whitelist: unknown kind falls back to other', buildInteractiveField('mystery', null) === undefined, String(buildInteractiveField('mystery', null)));
   const longSession = 's'.repeat(200);
   check('0.13.0 host whitelist: sessionId clamped to 120 chars', (buildInteractiveField('approval', longSession)?.sessionId ?? '').length === 120, String((buildInteractiveField('approval', longSession)?.sessionId ?? '').length));
+
+  // 0.14.0: lastClick's sessionId comes from the show/update payload via
+  // normalizeSessionId — same clamp, no inheritance across cards.
+  check('0.14.0 normalizeSessionId: keeps a plain string', normalizeSessionId('sess-9') === 'sess-9', String(normalizeSessionId('sess-9')));
+  check('0.14.0 normalizeSessionId: clamps overlong ids to 120 chars', normalizeSessionId(longSession).length === 120, String(normalizeSessionId(longSession).length));
+  check('0.14.0 normalizeSessionId: rejects non-strings and blanks', normalizeSessionId(42) === null && normalizeSessionId('  ') === null && normalizeSessionId(null) === null && normalizeSessionId(undefined) === null, JSON.stringify([normalizeSessionId(42), normalizeSessionId('  '), normalizeSessionId(null), normalizeSessionId(undefined)]));
 
   for (const [line, expected] of [
     ['answered choice=allowed-once', { choice: 'allowed-once', ok: true }],
@@ -1706,6 +1929,11 @@ function connectFake(h, pipe = '\\\\.\\pipe\\dsh-notice-helper-card-4321-1') {
       calls.push({ type: 'hide' });
     }
     destroy() {}
+    // 0.14.0: placed lines carry the native window handle so the host can post
+    // WM_CLOSE for a graceful click close; the fake answers a fixed handle.
+    getNativeWindowHandle() {
+      return Buffer.from([0xa6, 0x0e, 0x61, 0x00, 0, 0, 0, 0]); // 6369894 LE
+    }
   }
   const fakeElectron = {
     app: fakeApp,
@@ -1851,6 +2079,16 @@ function connectFake(h, pipe = '\\\\.\\pipe\\dsh-notice-helper-card-4321-1') {
       Number.isFinite(Number(shownTokens.sendMs)) &&
       Number.isFinite(Number(shownTokens.pipeConnectMs)),
     String(shownLine),
+  );
+  // 0.14.0: the warm `placed` line must carry the card's native window handle
+  // so the host can post WM_CLOSE for a graceful click-close. The fake window
+  // in this section answers the 8-byte LE buffer of 0x00610EA6 => 6360742.
+  const warmPlacedLine = writes.join('').split('\n').find((line) => line.startsWith('placed '));
+  const warmPlacedTokens = warmPlacedLine ? parseTokens(warmPlacedLine.slice('placed '.length)) : {};
+  check(
+    '0.14.0 prewarm: the placed line carries the native hwnd token',
+    warmPlacedTokens.hwnd === '6360742',
+    JSON.stringify({ warmPlacedLine }),
   );
   const warmRecord = (() => {
     try {
@@ -2032,6 +2270,15 @@ function connectFake(h, pipe = '\\\\.\\pipe\\dsh-notice-helper-card-4321-1') {
     }
   }
   const placedTokens = placedLine ? parseTokens(placedLine.slice('placed '.length)) : {};
+  // 0.14.0: cold reveal used to skip the `placed` line entirely, so the host
+  // never learned the card's native window handle and graceful click-close had
+  // nothing to aim at. The fake window has no getNativeWindowHandle, so the
+  // token itself degrades to `null` here — the line must still be emitted.
+  check(
+    '0.14.0 placement: cold reveal emits the placed line (hwnd token present)',
+    loadError === null && placedLine !== null && 'x' in placedTokens && 'hwnd' in placedTokens,
+    JSON.stringify({ loadError: String(loadError), placedLine }),
+  );
   // Cold reveal: the window must sit inside the secondary monitor. The proof
   // lives in the poisoned stub: getDisplayMatching returns the PRIMARY on
   // purpose, so a landing x >= 1920 is only reachable through the new picker.

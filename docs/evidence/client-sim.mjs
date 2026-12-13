@@ -20,7 +20,7 @@ globalThis.window = {
   },
 };
 runInThisContext(readFileSync(CLIENT_PATH, 'utf8'), { filename: CLIENT_PATH });
-const { apply, inject } = captured.factory(() => {
+const { apply, inject, __test: topTest } = captured.factory(() => {
   throw new Error('client half must not require() anything');
 });
 
@@ -212,11 +212,16 @@ check(
 dispose2();
 
 // --- case 3: never throws with a hostile context ----------------------------
+// apply() must not throw on hostile contexts; the returned disposers are
+// captured so the bridges these calls install do not leak poll chains into
+// later timing-sensitive cases (pre-existing fixture gap, see 0.14.0).
 let threw = false;
 const reportsBeforeHostile = reportBodies().length;
 try {
-  apply(undefined);
-  apply({ get uiSession() { throw new Error('boom'); } });
+  const d1 = apply(undefined);
+  if (typeof d1 === 'function') d1();
+  const d2 = apply({ get uiSession() { throw new Error('boom'); } });
+  if (typeof d2 === 'function') d2();
 } catch (err) {
   threw = true;
 }
@@ -582,20 +587,25 @@ check(
     ['s9', new Map([['approval:9', { key: 'approval:9', kind: 'approval', answer: answerLog }]])],
   ]);
   const store7 = makeStore(() => pendingMap7);
+  const opened = [];
+  const openLog = [];
+  let wsBoom = false;
+  const wsSpy = { openSession: (sessionId) => { openLog.push({ sessionId, boom: wsBoom, t: Date.now() }); if (wsBoom) throw new Error('ws boom'); opened.push(sessionId); } };
   const ctx7 = {
     uiSession: { pendingInteractions: store7 },
     sessions: {
       list: makeStore(() => ({ ids: ['s9'], byId: { s9: { id: 's9', title: '卡答桥' } } })),
     },
+    get: (name) => (name === 'uiWorkspace' ? wsSpy : undefined),
   };
   const postedBefore = posted.length;
-  const originalFetch = globalThis.fetch;
-  let lastAnswer = { choice: 'allowed-once', at: 7000, latencyMs: 5, ok: true };
+  const originalFetch = globalThis.fetch;  let lastAnswer = { choice: 'allowed-once', at: 7000, latencyMs: 5, ok: true };
+  let lastClick = null;
   globalThis.fetch = (url, options) => {
     if (String(url).endsWith('/status')) {
       // Record it like the shared recorder would, then serve the scripted body.
       posted.push({ url, options });
-      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ card: { lastAnswer: { ...lastAnswer } } }) });
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ card: { lastAnswer: { ...lastAnswer }, lastClick: lastClick ? { ...lastClick } : null } }) });
     }
     return originalFetch(url, options);
   };
@@ -637,11 +647,113 @@ check(
     JSON.stringify(answers[2]),
   );
 
+  // 0.14.3 regression: real DSH 0.2.2 uses uiSession.sessionStatus as
+  // Map<sessionId, { running, pendingInteraction }>. itemOf must take raw from
+  // the INNER pending object (that is where answer() lives), not the wrapper.
+  delete ctx7.uiSession.pendingInteractions;
+  ctx7.uiSession.sessionStatus = store7;
+  const statusAnswers = [];
+  pendingMap7 = new Map([['s9', {
+    running: true,
+    pendingInteraction: { key: 'approval:10', kind: 'approval', answer: (choice) => statusAnswers.push(choice) },
+  }]]);
+  store7.emit();
+  lastAnswer = { choice: 'rejected', at: 7300, latencyMs: 5, ok: true };
+  await sleep(2400);
+  check(
+    'bridge answers approval through real sessionStatus wrapper shape',
+    statusAnswers[0] === 'rejected',
+    JSON.stringify(statusAnswers),
+  );
+
+  // --- 0.14.0: click bridge -> uiWorkspace.openSession -------------------------
+  // Same poll loop style as the answer bridge: a fresh lastClick.at navigates
+  // once; a click with no sessionId is ignored; failures stay silent (one
+  // warn) and leave lastClickError for /status-style inspection. Both bridges
+  // from apply(ctx7) are still live here — dispose happens after this block.
+  lastClick = { at: 8100, action: 'click', focus: { ok: true }, sessionId: 'sess-bridge-a' };
+  await sleep(2400);
+  check('click bridge: openSession called with the recorded sessionId', opened.length === 1 && opened[0] === 'sess-bridge-a', JSON.stringify(opened));
+  check('click bridge: lastClickError cleared on success', topTest.getLastClickError() === null, String(topTest.getLastClickError()));
+  const clickReport = reportBodies().filter((entry) => entry.data?.stage === 'card-click').at(-1);
+  check('click bridge: reports ok per delivered click', clickReport?.data?.ok === true && clickReport?.data?.sessionId === 'sess-bridge-a', JSON.stringify(clickReport?.data));
+
+  // 0.14.0 diagnostics: page.latest=null on the real machine could not separate
+  // "bridge never installed" from "installed but silent". The installer now
+  // emits two one-shot markers through the normal report channel. Earlier
+  // apply() calls in this sim also installed bridges, so scope the markers to
+  // the reports made by THIS instance (posts since postedBefore).
+  const reportsSince = () =>
+    posted
+      .slice(postedBefore)
+      .filter((entry) => eventOf(entry) === 'page-report')
+      .map((entry) => JSON.parse(entry.options.body));
+  const bridgeMarkers = reportsSince().filter((entry) => entry.data?.stage === 'click-bridge');
+  const installedMarker = bridgeMarkers.find((entry) => entry.data?.event === 'installed');
+  const firstPollMarker = bridgeMarkers.find((entry) => entry.data?.event === 'first-poll');
+  check('click bridge: emits an installed marker once', Boolean(installedMarker) && bridgeMarkers.filter((entry) => entry.data?.event === 'installed').length === 1, JSON.stringify(bridgeMarkers.map((entry) => entry.data?.event)));
+  check('click bridge: emits a first-poll marker once (fetch succeeded)', Boolean(firstPollMarker) && bridgeMarkers.filter((entry) => entry.data?.event === 'first-poll').length === 1, JSON.stringify(bridgeMarkers.map((entry) => entry.data?.event)));
+  check('click bridge: installed marker carries the poll interval', typeof installedMarker?.data?.pollMs === 'number' && installedMarker.data.pollMs > 0, JSON.stringify(installedMarker?.data));
+  check('click bridge: first-poll marker carries the HTTP outcome', firstPollMarker?.data?.ok === true && firstPollMarker?.data?.status === 200, JSON.stringify(firstPollMarker?.data));
+
+  // Same at again -> deduped, no second openSession.
+  await sleep(1400);
+  check('click bridge: same-at clicks are deduped', opened.length === 1, JSON.stringify(opened));
+
+  // A click without a sessionId never touches the workspace.
+  lastClick = { at: 8200, action: 'click', focus: { ok: true }, sessionId: null };
+  await sleep(2400);
+  check('click bridge: null sessionId is ignored', opened.length === 1, JSON.stringify(opened));
+
+  // A throwing openSession is swallowed: no throw escapes the poll, error is
+  // recorded, and the next fresh click still tries again.
+  wsBoom = true;
+  lastClick = { at: 8300, action: 'click', focus: { ok: true }, sessionId: 'sess-bridge-b' };
+  await sleep(2400);
+  // getLastClickError comes from the SAME factory instance apply(ctx7) used
+  // (each captured.factory() call builds a fresh closure). 'sess-bridge-b'
+  // threw inside openSession, so `opened` still holds only the successes.
+  check('click bridge: throwing openSession is captured, not propagated', topTest.getLastClickError() === 'ws boom' && opened.length === 1 && openLog.length === 2, `${String(topTest.getLastClickError())}/${JSON.stringify(opened)}/openLog=${JSON.stringify(openLog.map((e) => e.sessionId))}`);
+  wsBoom = false;
+  lastClick = { at: 8400, action: 'click', focus: { ok: true }, sessionId: 'sess-bridge-c' };
+  await sleep(2400);
+  check('click bridge: recovers after a failed openSession', opened.length === 2 && opened[1] === 'sess-bridge-c', JSON.stringify(opened));
+
   dispose7();
   const pollsAtDispose = posted.slice(postedBefore).filter(isStatusPoll).length;
   await sleep(1400);
   const pollsAfter = posted.slice(postedBefore).filter(isStatusPoll).length;
   check('bridge dispose stops the poll loop', pollsAfter - pollsAtDispose <= 1, `${pollsAtDispose} -> ${pollsAfter}`);
+
+  // Pure helpers.
+  check(
+    'click bridge pure: isClickPayload accepts at+sessionId, rejects the rest',
+    test.isClickPayload({ at: 1, sessionId: 's' }) === true &&
+      test.isClickPayload({ at: 1, sessionId: null }) === false &&
+      test.isClickPayload({ sessionId: 's' }) === false &&
+      test.isClickPayload({ at: '1', sessionId: 's' }) === false &&
+      test.isClickPayload(null) === false &&
+      test.isClickPayload('click') === false,
+    JSON.stringify([test.isClickPayload({ at: 1, sessionId: 's' }), test.isClickPayload(null)]),
+  );
+  check(
+    'click bridge pure: openSessionForClick without uiWorkspace reports no-uiWorkspace',
+    test.openSessionForClick({ get: () => undefined }, { at: 1, sessionId: 's1' }).ok === false &&
+      test.openSessionForClick({ get: () => undefined }, { at: 1, sessionId: 's1' }).error === 'no-uiWorkspace' &&
+      test.openSessionForClick({}, { at: 1, sessionId: 's1' }).ok === false,
+    JSON.stringify(test.openSessionForClick({ get: () => undefined }, { at: 1, sessionId: 's1' })),
+  );
+  check(
+    'click bridge pure: openSessionForClick with a non-function openSession reports unsupported',
+    test.openSessionForClick({ get: () => ({ openSession: 42 }) }, { at: 1, sessionId: 's1' }).ok === false,
+    JSON.stringify(test.openSessionForClick({ get: () => ({ openSession: 42 }) }, { at: 1, sessionId: 's1' })),
+  );
+  const boomCtx = { get: () => ({ openSession: () => { throw new Error('pure-boom'); } }) };
+  check(
+    'click bridge pure: openSessionForClick captures workspace throws',
+    test.openSessionForClick(boomCtx, { at: 1, sessionId: 's1' }).ok === false && /pure-boom/.test(String(test.openSessionForClick(boomCtx, { at: 1, sessionId: 's1' }).error)),
+    JSON.stringify(test.openSessionForClick(boomCtx, { at: 1, sessionId: 's1' })),
+  );
 
   // Pure helpers: kind whitelist + hostile payloads.
   check('bridge pure: question choices never match', test.matchAnswer({ kind: 'question', raw: {} }, { choice: 'approve', at: 1 }) .ok === false, 'question');

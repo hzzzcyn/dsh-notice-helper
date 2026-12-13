@@ -601,8 +601,22 @@ function placementFor(anchorRect) {
 /** 0.11.0 D2: one line the host folds into /status.card.lastCard.placed. */
 function writePlaced(placement) {
   const area = placement.workArea;
+  // 0.14.0: the card window's native handle, so the host can post WM_CLOSE for
+  // a graceful close-on-click (instead of killing the process and leaving a
+  // corpse window until the OS reaps it). getNativeWindowHandle() is an 8-byte
+  // Buffer on Windows; absent/empty => the host keeps the immediate kill.
+  let hwndToken = 'null';
+  try {
+    const raw = typeof mainWindow?.getNativeWindowHandle === 'function' && mainWindow && !mainWindow.isDestroyed()
+      ? mainWindow.getNativeWindowHandle()
+      : null;
+    const value = raw && raw.length >= 8 ? Number(raw.readBigUInt64LE(0)) : null;
+    if (Number.isFinite(value) && value > 0) hwndToken = String(value);
+  } catch (err) {
+    logError('getNativeWindowHandle', err);
+  }
   writeLine(
-    `placed anchor=${placement.anchor} display=${placement.displayId ?? 'null'} index=${placement.displayIndex ?? 'null'} count=${placement.displayCount ?? 'null'} x=${area.x} y=${area.y} w=${area.width} h=${area.height}`,
+    `placed anchor=${placement.anchor} display=${placement.displayId ?? 'null'} index=${placement.displayIndex ?? 'null'} count=${placement.displayCount ?? 'null'} hwnd=${hwndToken} x=${area.x} y=${area.y} w=${area.width} h=${area.height}`,
   );
 }
 
@@ -803,6 +817,13 @@ function hideCard(reason) {
     revealed = false;
     standby = true;
     closing = false;
+    // 0.14.2: the host has parsed `hidden reason=<...>` since 0.11.0 D3 (it
+    // drives lastCard.visible and, since the idle-reclaim fix, the prewarm
+    // idle countdown), but no emit site ever existed - a ttl-hidden warm card
+    // left the host believing the window was still on screen. Emit it here,
+    // where the pause is actually final (a show that won the race returns
+    // above without touching the window).
+    writeLine(`hidden reason=${reason}`);
     if (reason !== 'ttl') writeLine(`closed:${reason}`);
   });
 }
@@ -844,6 +865,14 @@ function reveal(source) {
   // real time, because only then is the comparison complete.
   if (!revealedEarly) appendTiming('ready');
   writeLine(`ready timing=${timingJson()}`);
+  // 0.14.0: cold cards never went through showWarm, so the host never learned
+  // the card's native window handle and graceful click-close had nothing to
+  // aim at. Emit the same `placed` line that cold cards always skipped.
+  try {
+    writePlaced(placementFor(normalizeRect(payload?.anchorRect)));
+  } catch (err) {
+    logError('writePlaced', err);
+  }
   if (!hovering) scheduleClose(ttlMs);
 }
 

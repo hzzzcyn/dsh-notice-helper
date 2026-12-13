@@ -37,6 +37,12 @@ export const DEFAULT_TTL_MS = 8000;
 export const MAX_STDERR_CHARS = 4096;
 /** argv marker the card's main process looks for. */
 export const PAYLOAD_FLAG = '--payload-b64';
+/**
+ * 0.14.0: after a graceful click close (WM_CLOSE), how long the host waits for
+ * the Electron window to exit on its own (quitCard animates ~120ms) before
+ * falling back to proc.kill(). Tests inject a small value; 0 = kill at once.
+ */
+export const GRACEFUL_CLOSE_MS = 200;
 
 const CARD_MAIN = fileURLToPath(new URL('../assets/card/main.cjs', import.meta.url));
 const KINDS = new Set(['approval', 'question', 'plan-review', 'other', 'complete', 'failed']);
@@ -86,6 +92,16 @@ export function buildInteractiveField(kind, sessionId) {
       ? { sessionId: sessionId.length > 120 ? sessionId.slice(0, 120) : sessionId }
       : {}),
   };
+}
+
+/**
+ * 0.14.0: the session a click should navigate to. The outbound payload only
+ * carries sessionId for whitelisted interactive kinds, so the host keeps the
+ * raw show() payload's value separately for lastClick. Pure, testable.
+ */
+export function normalizeSessionId(value) {
+  if (typeof value !== 'string' || value.trim().length === 0) return null;
+  return value.length > 120 ? value.slice(0, 120) : value;
 }
 
 /**
@@ -157,6 +173,40 @@ function normalizeRect(value) {
   if (![rect.x, rect.y, rect.width, rect.height].every((number) => Number.isFinite(number))) return null;
   if (rect.width <= 0 || rect.height <= 0) return null;
   return rect;
+}
+
+/**
+ * 0.14.0 diagnostics: freeze what the host half knew AT SHOW TIME, so a later
+ * bad-hwnd / wrong-screen click can be explained from /status alone. The click
+ * handler only sees the normalized outbound value; this keeps the raw input
+ * (`payload.hwnd` before normalizeHwnd), the presenter target snapshot and the
+ * per-stage anchor verdict that resolveAnchor used to swallow. Pure: the sim
+ * drives it directly.
+ */
+export function normalizeShowSnapshot(payload, hints = {}) {
+  const rawHwnd = payload?.hwnd ?? null;
+  const target = hints?.target && typeof hints.target === 'object' ? hints.target : null;
+  return {
+    // Exactly what arrived, before any normalization: a string, a negative or
+    // an object must stay visible - "null after normalize" alone cannot tell
+    // "host had no target" from "host had a target but it was garbage".
+    payloadHwnd: rawHwnd ?? null,
+    payloadHwndType: typeof rawHwnd,
+    target: target
+      ? {
+          hwnd: typeof target.hwnd === 'number' && Number.isFinite(target.hwnd) ? target.hwnd : null,
+          title: typeof target.title === 'string' ? target.title : null,
+          at: typeof target.at === 'number' && Number.isFinite(target.at) ? target.at : null,
+        }
+      : null,
+    anchorTrace: Array.isArray(hints?.anchorTrace)
+      ? hints.anchorTrace.map((step) => ({
+          stage: typeof step?.stage === 'string' ? step.stage : 'unknown',
+          source: typeof step?.source === 'string' ? step.source : null,
+          error: typeof step?.error === 'string' ? step.error : null,
+        }))
+      : [],
+  };
 }
 
 function normalizeTtl(value, fallback = DEFAULT_TTL_MS) {
@@ -260,6 +310,10 @@ export function parsePlacementLine(line) {
     display: num(tokens.display),
     displayIndex: num(tokens.index),
     displayCount: num(tokens.count),
+    // 0.14.0: the card window's native handle (main.cjs getNativeWindowHandle,
+    // emitted as `hwnd=<n>`). Absent on old card builds => null; the host only
+    // uses it for the graceful WM_CLOSE click close.
+    hwnd: num(tokens.hwnd),
     workArea: {
       x: num(tokens.x),
       y: num(tokens.y),
@@ -317,6 +371,12 @@ export function createCard(options = {}) {
     // 0.13.0: how long the host waits before hiding a successfully answered
     // card (design §4). Tests shrink it; production keeps the 1.4s default.
     answerHideDelayMs = ANSWER_HIDE_DELAY_MS,
+    // 0.14.0: graceful click close - ({hwnd,pid}) => {sent:true} asks the card
+    // window to close itself (WM_CLOSE via presenter). Absent => kill() at once
+    // (the 0.13.x behavior, still the fallback).
+    onCloseGraceful = null,
+    gracefulCloseMs = GRACEFUL_CLOSE_MS,
+    onNoTargetHwnd = null,
   } = options;
 
   let current = null;
@@ -327,6 +387,8 @@ export function createCard(options = {}) {
   /** 0.13.0: last `answered choice=` line the card emitted (design §9.5). */
   let lastAnswer = null;
   let answerHideTimer = null;
+  /** 0.14.0: sessionId from the raw show() payload, echoed on every lastClick. */
+  let lastSessionId = null;
 
   /**
    * The resident card. A soft dependency by design: `show()` tries it first and
@@ -343,6 +405,10 @@ export function createCard(options = {}) {
     ...(Number.isFinite(prewarmIdleMs) && prewarmIdleMs > 0 ? { idleMs: prewarmIdleMs } : {}),
     ...prewarmOptions,
     onLine: (line, record) => handleWarmLine(line, record),
+    // 0.14.2: every natural death of the resident (idle reclaim, crash,
+    // switch-off) is reported here so /status.card.lastCard stops claiming
+    // alive:true/visible:true for a window that no longer exists.
+    onResidentExit: (info) => noteResidentExit(info),
   });
 
   function warn(line) {
@@ -400,9 +466,100 @@ export function createCard(options = {}) {
     return { spawned: false, reason };
   }
 
+  /**
+   * 0.14.2: the resident process died (any natural reason). The pid guard keeps
+   * a later cold card - or a revived resident - from being marked dead by the
+   * exit of an older prewarm process.
+   */
+  function noteResidentExit(info) {
+    if (!lastCard || lastCard.pid !== info.pid) return;
+    lastCard = {
+      ...lastCard,
+      alive: false,
+      visible: false,
+      reason: 'resident-exit',
+      residentExitReason: info.reason ?? null,
+    };
+  }
+
   /** True while a card the user can see is on screen (0.11.0 D3 merge gate). */
   function isShowing() {
     return Boolean(lastCard && lastCard.visible === true);
+  }
+
+  /**
+   * 0.14.0: one guarded click -> focus path for the cold and warm handlers.
+   *
+   * Real-machine 0.14.0 forensics: a click landed with focus.error='bad-hwnd'
+   * because the outbound hwnd was already null - focusWindow just restated
+   * that. The guard keeps bad parameters away from onClick and records WHY,
+   * with the raw value echoed for the next run.
+   *
+   * @param {number|null} rawHwnd the outbound/payload hwnd, as received.
+   * @param {number|null} pid card process id.
+   * @param {number} at click timestamp.
+   * @param {string|null} sessionId shown-card session id.
+   * @returns {{ handled: boolean }} handled=true when lastClick was written.
+   */
+  function runCardClick(rawHwnd, pid, at, sessionId) {
+    if (normalizeHwnd(rawHwnd) === null) {
+      // 0.14.1 click fallback: a null/invalid outbound hwnd used to dead-end
+      // here ('no-target-hwnd') even though a DSH window was focused at show
+      // time - the stale-snapshot bug in index.js (fixed there too). The host
+      // may inject onNoTargetHwnd to re-read the presenter's CURRENT target and
+      // focus that instead; the guard below still fires when no fallback saves
+      // the click, so diagnostics keep naming the real cause. lastClick.hwnd
+      // keeps echoing the RAW payload value (payload hwnd, never the fallback).
+      if (typeof onNoTargetHwnd === 'function') {
+        let fallbackFocus = null;
+        try {
+          fallbackFocus = onNoTargetHwnd({ rawHwnd: rawHwnd ?? null, pid: pid ?? null });
+        } catch (err) {
+          fallbackFocus = { ok: false, error: noteError(`card click fallback: ${errText(err)}`) };
+        }
+        if (fallbackFocus && typeof fallbackFocus.then === 'function') {
+          lastClick = { at, action: 'click', focus: null, sessionId, hwnd: rawHwnd };
+          Promise.resolve(fallbackFocus).then(
+            (value) => {
+              lastClick = { at, action: 'click', focus: value ?? null, sessionId, hwnd: rawHwnd };
+            },
+            (err) => {
+              lastClick = { at, action: 'click', focus: { ok: false, error: noteError(`card focus: ${errText(err)}`) }, sessionId, hwnd: rawHwnd };
+            },
+          );
+          return { handled: true };
+        }
+        lastClick = { at, action: 'click', focus: fallbackFocus ?? null, sessionId, hwnd: rawHwnd };
+        return { handled: true };
+      }
+      // No usable target and no fallback: never call onClick with a null hwnd
+      // (it used to answer the useless 'bad-hwnd'); the echo names the cause.
+      lastClick = { at, action: 'click', focus: { ok: false, error: 'no-target-hwnd', hwnd: rawHwnd ?? null }, sessionId, hwnd: rawHwnd };
+      return { handled: true };
+    }
+    let focus = null;
+    try {
+      if (typeof onClick === 'function') {
+        focus = onClick({ hwnd: rawHwnd, pid });
+      }
+    } catch (err) {
+      focus = { ok: false, error: noteError(`card click: ${errText(err)}`) };
+    }
+    if (focus && typeof focus.then === 'function') {
+      // focusWindow is synchronous today; keep a promise harmless if that changes.
+      lastClick = { at, action: 'click', focus: null, sessionId, hwnd: rawHwnd };
+      Promise.resolve(focus).then(
+        (value) => {
+          lastClick = { at, action: 'click', focus: value ?? null, sessionId, hwnd: rawHwnd };
+        },
+        (err) => {
+          lastClick = { at, action: 'click', focus: { ok: false, error: noteError(`card focus: ${errText(err)}`) }, sessionId, hwnd: rawHwnd };
+        },
+      );
+      return { handled: true };
+    }
+    lastClick = { at, action: 'click', focus: focus ?? null, sessionId, hwnd: rawHwnd };
+    return { handled: true };
   }
 
   function handleLine(line, record, payload) {
@@ -429,42 +586,29 @@ export function createCard(options = {}) {
     // 0.11.0 D2: what the card process measured for this show.
     const placed = parsePlacementLine(line);
     if (placed) {
-      if (lastCard && lastCard.pid === record.pid) lastCard = { ...lastCard, placed };
+      // 0.14.0: the card's own native window handle (main.cjs
+      // getNativeWindowHandle). The graceful WM_CLOSE path needs it; absent on
+      // old card builds, which just keeps the immediate kill.
+      if (placed.hwnd > 0) record.hwnd = placed.hwnd;
+      if (lastCard && lastCard.pid === record.pid) {
+        lastCard = { ...lastCard, placed, ...(placed.hwnd > 0 ? { cardHwnd: placed.hwnd } : {}) };
+      }
       return;
     }
 
     if (line === 'click') {
       if (record !== current) return;
-      let focus = null;
-      try {
-        if (typeof onClick === 'function') {
-          focus = onClick({ hwnd: payload.hwnd, pid: record.pid });
-        }
-      } catch (err) {
-        focus = { ok: false, error: noteError(`card click: ${errText(err)}`) };
-      }
-      const at = now();
-      if (focus && typeof focus.then === 'function') {
-        // focusWindow is synchronous today; keep a promise harmless if that changes.
-        lastClick = { at, action: 'click', focus: null };
-        Promise.resolve(focus).then(
-          (value) => {
-            lastClick = { at, action: 'click', focus: value ?? null };
-          },
-          (err) => {
-            lastClick = { at, action: 'click', focus: { ok: false, error: noteError(`card focus: ${errText(err)}`) } };
-          },
-        );
-      } else {
-        lastClick = { at, action: 'click', focus: focus ?? null };
-      }
+      // 0.14.0: guarded path - a null/invalid outbound hwnd records
+      // 'no-target-hwnd' (with the raw value echoed) instead of feeding
+      // focusWindow a parameter it can only answer with 'bad-hwnd'.
+      runCardClick(payload.hwnd ?? null, record.pid, now(), lastSessionId);
       close('click');
       return;
     }
 
     if (line === 'close') {
       if (record !== current) return;
-      lastClick = { at: now(), action: 'close' };
+      lastClick = { at: now(), action: 'close', sessionId: lastSessionId };
       close('close');
       return;
     }
@@ -507,7 +651,12 @@ export function createCard(options = {}) {
 
     const placed = parsePlacementLine(line);
     if (placed) {
-      if (lastCard && lastCard.pid === record.pid) lastCard = { ...lastCard, placed };
+      // 0.14.0: resident card window handle, same as the cold path (graceful
+      // WM_CLOSE close-on-click needs it).
+      if (placed.hwnd > 0) record.hwnd = placed.hwnd;
+      if (lastCard && lastCard.pid === record.pid) {
+        lastCard = { ...lastCard, placed, ...(placed.hwnd > 0 ? { cardHwnd: placed.hwnd } : {}) };
+      }
       return;
     }
 
@@ -549,35 +698,16 @@ export function createCard(options = {}) {
     }
 
     if (line === 'click') {
-      let focus = null;
-      try {
-        if (typeof onClick === 'function') {
-          focus = onClick({ hwnd: record.payload?.hwnd ?? null, pid: record.pid });
-        }
-      } catch (err) {
-        focus = { ok: false, error: noteError(`card click: ${errText(err)}`) };
-      }
-      const at = now();
-      if (focus && typeof focus.then === 'function') {
-        lastClick = { at, action: 'click', focus: null };
-        Promise.resolve(focus).then(
-          (value) => {
-            lastClick = { at, action: 'click', focus: value ?? null };
-          },
-          (err) => {
-            lastClick = { at, action: 'click', focus: { ok: false, error: noteError(`card focus: ${errText(err)}`) } };
-          },
-        );
-      } else {
-        lastClick = { at, action: 'click', focus: focus ?? null };
-      }
+      // 0.14.0: same guarded path as the cold card; the resident hides, it is
+      // not killed. record.payload is the outbound sent over the pipe.
+      runCardClick(record.payload?.hwnd ?? null, record.pid, now(), lastSessionId);
       // The warm card hides after a click; it is no longer mergeable.
-      if (lastCard) lastCard = { ...lastCard, visible: false, hidden: { at, reason: 'click' } };
+      if (lastCard) lastCard = { ...lastCard, visible: false, hidden: { at: now(), reason: 'click' } };
       return;
     }
 
     if (line === 'close') {
-      lastClick = { at: now(), action: 'close' };
+      lastClick = { at: now(), action: 'close', sessionId: lastSessionId };
       if (lastCard) lastCard = { ...lastCard, visible: false, hidden: { at: now(), reason: 'close' } };
       return;
     }
@@ -664,7 +794,46 @@ export function createCard(options = {}) {
         const tail = record.stderrBuffer ? `: ${record.stderrBuffer.slice(-300)}` : '';
         noteError(`card exited before ready (code ${code ?? 'null'}${signal ? `, signal ${signal}` : ''})${tail}`);
       }
+      // 0.14.0: the card exited on its own after a graceful WM_CLOSE - the
+      // pending kill fallback is no longer needed.
+      if (record.gracefulTimer) {
+        clearTimeout(record.gracefulTimer);
+        record.gracefulTimer = null;
+      }
     });
+  }
+
+  /**
+   * 0.14.0: ask the card window to close itself before falling back to kill().
+   * `onCloseGraceful({ hwnd })` (injected by index.js -> presenter) posts
+   * WM_CLOSE to the card window; the Electron main then runs its own quitCard
+   * animation and exits, destroying the window at once instead of leaving a
+   * corpse window hovering while the killed process unwinds. Any failure falls
+   * straight back to kill() - behavior is never worse than 0.13.x.
+   * Requires the placed line to have carried `hwnd=` (0.14.0 main.cjs).
+   */
+  function closeGracefully(record, finish) {
+    if (typeof onCloseGraceful !== 'function' || !(record.hwnd > 0)) return false;
+    let sent = false;
+    try {
+      const outcome = onCloseGraceful({ hwnd: record.hwnd, pid: record.pid });
+      sent = outcome === true || (outcome && typeof outcome === 'object' && outcome.sent === true);
+    } catch (err) {
+      noteError(`card graceful close: ${errText(err)}`);
+      return false;
+    }
+    if (!sent) return false;
+    if (gracefulCloseMs > 0) {
+      const timer = setTimeout(() => {
+        record.gracefulTimer = null;
+        finish();
+      }, gracefulCloseMs);
+      if (typeof timer?.unref === 'function') timer.unref();
+      record.gracefulTimer = timer;
+    } else {
+      finish();
+    }
+    return true;
   }
 
   function close(reason) {
@@ -681,15 +850,35 @@ export function createCard(options = {}) {
     }
     record.closedReason = reason;
     record.alive = false;
-    try {
-      record.proc.kill();
-    } catch (err) {
-      noteError(`card kill: ${errText(err)}`);
-    }
+    const finish = () => {
+      if (record.killed) return;
+      record.killed = true;
+      if (record.gracefulTimer) {
+        clearTimeout(record.gracefulTimer);
+        record.gracefulTimer = null;
+      }
+      try {
+        record.proc.kill();
+      } catch (err) {
+        noteError(`card kill: ${errText(err)}`);
+      }
+    };
+    // 0.14.0: a click on a cold card first asks the window to close itself
+    // (WM_CLOSE through the presenter); kill remains the fallback after
+    // gracefulCloseMs. Every other reason keeps the old immediate kill.
+    const gracefulSent = reason === 'click' && closeGracefully(record, finish);
+    if (!gracefulSent) finish();
     if (lastCard && lastCard.pid === record.pid) {
-      lastCard = { ...lastCard, alive: false, visible: false, reason: 'closed', closedReason: reason };
+      lastCard = {
+        ...lastCard,
+        alive: false,
+        visible: false,
+        reason: 'closed',
+        closedReason: reason,
+        ...(gracefulSent ? { gracefulClose: true } : {}),
+      };
     }
-    return { closed: true, reason: 'closed' };
+    return { closed: true, reason: 'closed', graceful: gracefulSent };
   }
 
   /**
@@ -751,6 +940,10 @@ export function createCard(options = {}) {
           ? outbound.interactive.actions.slice()
           : null,
       ttlMs: Number.isFinite(Number(outbound?.ttlMs)) ? Number(outbound.ttlMs) : null,
+      // 0.14.0: the hwnd the CLICK will actually use (post-normalize). When a
+      // click still answers bad-hwnd/no-target-hwnd, this is the value that
+      // was on the card - no more guessing what the click handler saw.
+      hwnd: outbound?.hwnd ?? null,
       answerState: 'idle',
     };
   }
@@ -775,6 +968,11 @@ export function createCard(options = {}) {
 
     // Single card: whatever is still running goes first.
     if (current) close('replaced');
+
+    // 0.14.0: keep the raw payload's sessionId for click -> openSession. The
+    // outbound/whitelisted payload may not carry it (attention cards included),
+    // and the resident renderer must not need to know about it.
+    lastSessionId = normalizeSessionId(payload?.sessionId);
 
     // Re-validated here as well: the router already whitelisted `theme`, but this
     // is the last stop before the bytes leave the host, and `system` is the safe
@@ -812,6 +1010,9 @@ export function createCard(options = {}) {
         themeSource: outbound.themeSource,
         anchorSource,
         anchorRect: outbound.anchorRect,
+        // 0.14.0 diagnostics: what the host knew at show time (raw payload
+        // hwnd, presenter target, per-stage anchor verdict).
+        showSnapshot: normalizeShowSnapshot(payload, hints),
         visible: true,
       };
       return { spawned: false, warm: true, mode: 'warm', reason: null, pid: warm.pid ?? null };
@@ -859,6 +1060,11 @@ export function createCard(options = {}) {
       closedReason: null,
       stdoutBuffer: '',
       stderrBuffer: '',
+      // 0.14.0: the card's native window handle, learned from the placed line
+      // (graceful click close). Null until the card reports it.
+      hwnd: null,
+      killed: false,
+      gracefulTimer: null,
     };
     current = record;
     resident.noteColdSpawn();
@@ -880,6 +1086,9 @@ export function createCard(options = {}) {
       themeSource: outbound.themeSource,
       anchorSource,
       anchorRect: outbound.anchorRect,
+      // 0.14.0 diagnostics: what the host knew at show time (raw payload hwnd,
+      // presenter target, per-stage anchor verdict).
+      showSnapshot: normalizeShowSnapshot(payload, hints),
       visible: true,
     };
     attach(record, outbound);
@@ -906,6 +1115,11 @@ export function createCard(options = {}) {
   function update(patch = {}, hints = {}) {
     if (disposed) return { updated: false, reason: 'disposed' };
     if (!isShowing()) return { updated: false, reason: 'not-showing' };
+
+    // A merge update may omit sessionId; keep the one from the original show.
+    if (Object.prototype.hasOwnProperty.call(patch, 'sessionId')) {
+      lastSessionId = normalizeSessionId(patch.sessionId);
+    }
 
     const theme = THEMES.has(patch.theme) ? patch.theme : lastCard?.theme ?? 'system';
     const themeSource = THEME_SOURCES.has(patch.themeSource)
@@ -942,6 +1156,8 @@ export function createCard(options = {}) {
         themeSource,
         anchorSource,
         anchorRect: outbound.anchorRect,
+        // 0.14.0: merge changes the click target - keep the snapshot current.
+        showSnapshot: normalizeShowSnapshot(patch, hints),
         updatedAt: at,
         updates: (lastCard?.updates ?? 0) + 1,
       };
@@ -951,6 +1167,7 @@ export function createCard(options = {}) {
     const result = show(
       {
         ...patch,
+        sessionId: lastSessionId,
         anchorRect: outbound.anchorRect,
         theme,
         themeSource,

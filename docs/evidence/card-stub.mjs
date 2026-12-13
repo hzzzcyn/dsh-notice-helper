@@ -21,8 +21,41 @@ export function buildInteractiveField(kind, sessionId) {
   };
 }
 
+// 0.14.1: index.js now imports this too, so the stub mirrors the real
+// lib/card.js contract (there is NO payload-borne passthrough: the snapshot is
+// always rebuilt from hints.target / hints.anchorTrace with whitelisted shapes,
+// which is exactly why the old hints-less card.show calls froze null/[]).
+export function normalizeShowSnapshot(payload, hints = {}) {
+  const rawHwnd = payload?.hwnd ?? null;
+  const target = hints?.target && typeof hints.target === 'object' ? hints.target : null;
+  return {
+    payloadHwnd: rawHwnd ?? null,
+    payloadHwndType: typeof rawHwnd,
+    target: target
+      ? {
+          hwnd: typeof target.hwnd === 'number' && Number.isFinite(target.hwnd) ? target.hwnd : null,
+          title: typeof target.title === 'string' ? target.title : null,
+          at: typeof target.at === 'number' && Number.isFinite(target.at) ? target.at : null,
+        }
+      : null,
+    anchorTrace: Array.isArray(hints?.anchorTrace)
+      ? hints.anchorTrace.map((step) => ({
+          stage: typeof step?.stage === 'string' ? step.stage : 'unknown',
+          source: typeof step?.source === 'string' ? step.source : null,
+          error: typeof step?.error === 'string' ? step.error : null,
+        }))
+      : [],
+  };
+}
+
 export function createCard(opts = {}) {
   const cfg = () => globalThis.__cardStub ?? {};
+  // 0.14.1: expose the callbacks index.js injects so the sim can invoke the
+  // click fallback through the same wiring the host uses. Rebuilt controllers
+  // (refreshCard) re-capture on every createCard call.
+  globalThis.__cardCallOpts = globalThis.__cardCallOpts ?? {};
+  if (typeof opts.onClick === 'function') globalThis.__cardCallOpts.onClick = opts.onClick;
+  if (typeof opts.onNoTargetHwnd === 'function') globalThis.__cardCallOpts.onNoTargetHwnd = opts.onNoTargetHwnd;
   const calls = (globalThis.__cardCalls = globalThis.__cardCalls ?? {
     warm: 0,
     show: [],

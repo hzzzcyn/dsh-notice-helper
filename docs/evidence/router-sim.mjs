@@ -1134,12 +1134,94 @@ let customSoundId = null;
       JSON.stringify(supOff),
     );
 
+    // --- 0.14.1: target snapshot must be taken AFTER the flash ---------------
+    // Real-machine bug (2026-12-08): handleAttention snapshotted presenter target
+    // BEFORE presenter.flash, but the flash's pickNativeWindow is what WRITES
+    // state.target - so the first event after a restart sent payload hwnd=null
+    // and every click died with 'no-target-hwnd'.
+    // A: first event after a restart - no target yet, the flash picks one.
+    globalThis.__presenterStub = { ...globalThis.__presenterStub, targetNull: true, targetAfterFlash: 70132, focusOk: true, focusVia: 'setforeground' };
+    globalThis.__presenterStubInstances.at(-1).setTarget(null);
+    const rA = await attention({ sessionId: 'snap-a', title: 'snap-a' });
+    const shownA = globalThis.__cardCalls.show.at(-1);
+    check(
+      '0.14.1 attention after restart shows the POST-flash target hwnd (payload hwnd 70132, not null)',
+      shownA?.fields?.hwnd === 70132
+        && shownA?.fields?.showSnapshot?.target?.hwnd === 70132
+        && shownA?.fields?.showSnapshot?.payloadHwnd === null
+        && shownA?.hints?.targetHwnd === 70132
+        && shownA?.hints?.target?.hwnd === 70132,
+      JSON.stringify({ shown: shownA?.fields?.hwnd, snap: shownA?.fields?.showSnapshot, hints: shownA?.hints }),
+    );
+    check(
+      '0.14.1 the refreshed anchor recompute writes the native-hwnd trace row (empty trace was the hints bug)',
+      Array.isArray(shownA?.fields?.showSnapshot?.anchorTrace)
+        && shownA.fields.showSnapshot.anchorTrace.some((step) => step?.stage === 'native-hwnd' && step?.source === 'rect' && step?.error === null)
+        && shownA.fields.showSnapshot.target.title === 'stub-window'
+        && shownA.fields.hwnd === 70132,
+      JSON.stringify(shownA?.fields?.showSnapshot),
+    );
+    globalThis.__presenterStub = { ...globalThis.__presenterStub, targetNull: false, targetAfterFlash: undefined };
+    // B: merge-window early exit must NOT flash (no re-pick, no sound) even
+    // though the pre-flash snapshot path now exists in front of it.
+    const flashesBeforeB = globalThis.__presenterCalls.flashes.length;
+    const beepsBeforeB = globalThis.__presenterCalls.beeps;
+    const rB1 = await attention({ sessionId: 'merge-b', title: 'merge-b' });
+    fakeNow += 5_000;
+    const rB2 = await attention({ sessionId: 'merge-b', title: 'merge-b-upd' });
+    const flashesAfterB = globalThis.__presenterCalls.flashes.length;
+    const beepsAfterB = globalThis.__presenterCalls.beeps;
+    const shownB = globalThis.__cardCalls.update.at(-1);
+    check(
+      '0.14.1 merge early exit stays pre-flash: no extra flash, no sound, warm update',
+      rB2.json?.card?.merged === true
+        && flashesAfterB === flashesBeforeB + 1
+        && beepsAfterB === beepsBeforeB + 1
+        && shownB?.fields?.title === 'merge-b-upd',
+      JSON.stringify({ rB1: rB1.json?.card, rB2: rB2.json?.card, flashes: [flashesBeforeB, flashesAfterB], beeps: [beepsBeforeB, beepsAfterB] }),
+    );
+    check(
+      '0.14.1 merged update fields carry a frozen showSnapshot (normalizeShowSnapshot path)',
+      shownB?.fields?.showSnapshot?.payloadHwnd === null && 'anchorTrace' in (shownB?.fields?.showSnapshot ?? {}),
+      JSON.stringify(shownB?.fields?.showSnapshot ?? null),
+    );
+    // C: click fallback - the card reports an unusable hwnd, the host re-reads
+    // the presenter's CURRENT target and focuses that instead.
+    const onClickC = globalThis.__cardCallOpts.onClick;
+    const onNoTargetHwndC = globalThis.__cardCallOpts.onNoTargetHwnd;
+    check('0.14.1 the card controller receives onClick and onNoTargetHwnd callbacks', typeof onClickC === 'function' && typeof onNoTargetHwndC === 'function', `onClick=${typeof onClickC} onNoTargetHwnd=${typeof onNoTargetHwndC}`);
+    const focusC1 = onNoTargetHwndC({ rawHwnd: null, pid: 9001 });
+    globalThis.__presenterStubInstances.at(-1).setTarget(null);
+    const focusC2 = onNoTargetHwndC({ rawHwnd: null, pid: 9001 });
+    check(
+      '0.14.1 null-hwnd click falls back to the current presenter target',
+      focusC1?.ok === true && focusC1?.via === 'fallback-current-target' && globalThis.__presenterCalls.focuses.at(-1) === 70132,
+      JSON.stringify(focusC1),
+    );
+    check(
+      '0.14.1 the fallback reports failure honestly when no target exists',
+      focusC2?.ok === false && focusC2?.error === 'no-target-hwnd',
+      JSON.stringify(focusC2),
+    );
+    const focusC3 = onClickC({ hwnd: 4242, pid: 9001 });
+    check(
+      '0.14.1 the primary click path still focuses the payload hwnd untouched',
+      focusC3?.ok === true && focusC3?.via !== 'fallback-current-target' && globalThis.__presenterCalls.focuses.at(-1) === 4242,
+      JSON.stringify(focusC3),
+    );
+    globalThis.__presenterStub = { ...globalThis.__presenterStub, focusOk: true, focusVia: 'setforeground' };
+    fakeNow += 32_000; // drain merge windows opened by this section
     // --- 0.13.0: host-side interactive whitelist + stack counter ------------
     // Placed after every section that asserts on merges/events state, because
     // these attentions are real events too (they bump merges.count and push
     // entries out of the D5 event ring).
     const attention13 = (extra = {}) =>
       spyCall('POST', '/event', JSON.stringify({ event: 'attention', count: 1, kind: 'approval', title: 't', ...extra }));
+    // Drain this section's merge windows first, then take a sessionless
+    // attention so the "no interactive sessionId" assertions below see a card
+    // that truly arrived without one (the 0.14.1 section left 'merge-b' showing).
+    fakeNow += 31_000;
+    await attention13({ title: 'drain-13' });
     let shown13 = globalThis.__cardCalls.show.at(-1);
     check(
       '0.13.0 approval attention carries interactive.actions [allow, reject]',

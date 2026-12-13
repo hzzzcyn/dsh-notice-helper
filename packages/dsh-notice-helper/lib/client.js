@@ -58,6 +58,9 @@ window.__ModuleLoader__.load({
     const MAX_BODY = 120;
     const NOTIFY_PREFIX = 'dsh-notice-helper';
 
+    /** 0.14.0: last click->openSession failure, exposed via exports.__test. */
+    let lastClickError = null;
+
     const KINDS = new Set(['approval', 'question', 'plan-review', 'other']);
     const KIND_BODY = {
       approval: '有一个操作等你确认',
@@ -266,11 +269,21 @@ window.__ModuleLoader__.load({
           report(ctx, 'answer-bridge-error', { error: errText(err) });
           console.warn('[dsh-notice-helper] card answer bridge failed; notifications unaffected', err);
         }
+        // 0.14.0: card click -> uiWorkspace.openSession(sessionId). Isolated
+        // from the answer bridge: a missing/old uiWorkspace costs nothing else.
+        let offClickBridge = () => {};
+        try {
+          offClickBridge = installClickBridge(ctx);
+        } catch (err) {
+          report(ctx, 'click-bridge-error', { error: errText(err) });
+          console.warn('[dsh-notice-helper] card click bridge failed; notifications unaffected', err);
+        }
         return () => {
           offSettings();
           offNotifications();
           offCompletion();
           offAnswerBridge();
+          offClickBridge();
         };
       } catch (err) {
         report(ctx, 'error', { error: errText(err) });
@@ -577,11 +590,18 @@ window.__ModuleLoader__.load({
       if (typeof value !== 'object') return null;
       const kind = kindOf(value);
       if (!kind) return null;
-      const id = value.key ?? value.rpcId ?? value.requestId ?? value.id ?? sessionId ?? 'unknown';
-      // 0.13.0: keep the RAW pending object on the item (additive field). The
-      // card-answer bridge needs the real `answer()` instance; existing
-      // consumers only read key/sessionId/kind and are unaffected.
-      return { key: String(id), sessionId: sessionId ?? value.sessionId ?? null, kind, raw: value };
+      // 0.14.3 fix: on real DSH the live answer()/review live on the inner
+      // pendingInteraction (or pending[0]) object, NOT on the session-status
+      // wrapper that kindOf() inspected. The answer bridge calls raw.answer(),
+      // so hand it the inner object; keep the wrapper for other consumers.
+      const inner =
+        value.pendingInteraction && typeof value.pendingInteraction === 'object'
+          ? value.pendingInteraction
+          : Array.isArray(value.pending) && value.pending.length > 0 && typeof value.pending[0] === 'object'
+            ? value.pending[0]
+            : value;
+      const id = inner.key ?? value.key ?? value.rpcId ?? value.requestId ?? value.id ?? sessionId ?? 'unknown';
+      return { key: String(id), sessionId: sessionId ?? value.sessionId ?? null, kind, raw: inner, wrapper: inner === value ? undefined : value };
     }
 
     function kindOf(value) {
@@ -908,6 +928,128 @@ window.__ModuleLoader__.load({
         return null;
       }
       return null;
+    }
+
+    /*
+     * ===================== 点击卡片 → 定位会话（0.14.0） =====================
+     * 宿主把卡片点击（含 sessionId）写到 /status 的 card.lastClick。这个 1 秒
+     * 轮询器和上面的应答桥同构，但按 lastClick.at 独立去重：拿到新 sessionId
+     * 就调用 DSH 的 uiWorkspace.openSession(sessionId)。老版本 DSH 没有这个
+     * 服务时静默跳过；调用失败只 warn 一次，并留痕给 /status 的 page.latest
+     * 与 exports.__test.lastClickError。全链路不抛错。
+     */
+    /** Pure shape check: only a real click carrying a session id can navigate. */
+    function isClickPayload(value) {
+      return Boolean(value)
+        && typeof value === 'object'
+        && typeof value.at === 'number'
+        && typeof value.sessionId === 'string'
+        && value.sessionId.length > 0;
+    }
+
+    /** Pure: one guarded ctx.get('uiWorkspace').openSession() call. */
+    function openSessionForClick(ctx, lastClick) {
+      if (!isClickPayload(lastClick)) return { ok: false, error: 'no-session' };
+      try {
+        const workspace = ctx && typeof ctx.get === 'function' ? ctx.get('uiWorkspace') : null;
+        if (!workspace || typeof workspace.openSession !== 'function') {
+          return { ok: false, error: 'no-uiWorkspace', sessionId: lastClick.sessionId };
+        }
+        workspace.openSession(lastClick.sessionId);
+        return { ok: true, sessionId: lastClick.sessionId };
+      } catch (err) {
+        return { ok: false, error: errText(err), sessionId: lastClick.sessionId };
+      }
+    }
+
+    function installClickBridge(ctx) {
+      let disposed = false;
+      let timer = null;
+      let inflight = false;
+      let lastAt = null;
+      // 0.14.0 diagnostics: real machine showed page.latest=null with a live
+      // click, which cannot separate "bridge never installed" from "fetch
+      // always failing" from "installed but no click yet". These one-shot
+      // markers answer that from /status.page alone.
+      let installedReported = false;
+      let firstPollReported = false;
+
+      const tick = async () => {
+        if (disposed || inflight) return;
+        inflight = true;
+        try {
+          const response = await fetch(CARD_ANSWER_ENDPOINT, { method: 'GET' });
+          if (!firstPollReported) {
+            firstPollReported = true;
+            // Evidence that the installed loop is alive and the host route
+            // answers - whatever page.latest shows later.
+            report(ctx, 'click-bridge', { event: 'first-poll', ok: response?.ok === true, status: response?.status ?? null });
+          }
+          let data = null;
+          try {
+            data = response && typeof response.json === 'function' ? await response.json() : null;
+          } catch {
+            data = null;
+          }
+          const lastClick = data?.card?.lastClick;
+          if (isClickPayload(lastClick) && lastClick.at !== lastAt) {
+            lastAt = lastClick.at;
+            const result = openSessionForClick(ctx, lastClick);
+            if (result.ok === true) {
+              lastClickError = null;
+            } else {
+              lastClickError = result.error ?? 'unknown';
+              console.warn('[dsh-notice-helper] click -> openSession failed:', lastClickError);
+            }
+            // page.latest in GET /status keeps the success/failure evidence.
+            report(ctx, 'card-click', {
+              ok: result.ok === true,
+              sessionId: lastClick.sessionId,
+              error: result.error ?? null,
+            });
+          }
+        } catch {
+          // host unreachable: stay quiet, retry next tick. The one-shot
+          // first-poll marker stays pending, so "no first-poll + no card-click"
+          // in page.log still means the fetch never succeeded.
+        } finally {
+          inflight = false;
+        }
+      };
+
+      const loop = () => {
+        if (disposed) return;
+        timer = setTimeout(() => {
+          timer = null;
+          Promise.resolve(tick()).catch(() => {}).then(loop);
+        }, ANSWER_POLL_MS);
+      };
+
+      try {
+        loop();
+        if (!installedReported) {
+          installedReported = true;
+          // The installer ran - separate "bridge absent" from "bridge silent".
+          report(ctx, 'click-bridge', { event: 'installed', pollMs: ANSWER_POLL_MS });
+        }
+      } catch (err) {
+        console.warn('[dsh-notice-helper] click bridge failed to start', err);
+        disposed = true;
+        try {
+          report(ctx, 'click-bridge', { event: 'install-failed', error: errText(err) });
+        } catch {
+          // reporting must never break teardown
+        }
+        return () => {};
+      }
+
+      return () => {
+        disposed = true;
+        if (timer !== null) {
+          clearTimeout(timer);
+          timer = null;
+        }
+      };
     }
 
     // --- system notification fallback (host half degraded to `none`) ---------
@@ -2872,6 +3014,10 @@ window.__ModuleLoader__.load({
       CARD_LAST_ANSWER_KINDS,
       CARD_ANSWER_CHOICES,
       ANSWER_POLL_MS,
+      // 0.14.0: card click -> openSession bridge pure helpers + last error.
+      isClickPayload,
+      openSessionForClick,
+      getLastClickError: () => lastClickError,
       // 0.8.2: pure SVG descriptor + component factory for the nav icon, so
       // settings-sim can prove the size/currentColor contract without a DOM.
       noticeIconSvg,

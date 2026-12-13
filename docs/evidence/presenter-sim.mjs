@@ -173,6 +173,8 @@ function makeKoffiLoader(opts = {}) {
           if (opts.showWindowThrows) throw new Error(opts.showWindowThrows);
           const win = byHwnd(hwnd);
           if (win && command === 9) win.iconic = false;
+          // 0.14.0: SW_SHOW makes a tray-hidden window visible again.
+          if (win && command === 5) win.visible = true;
           return opts.showWindowResult !== false;
         };
       }
@@ -902,6 +904,32 @@ const DSH_WINDOW = (hwnd = 987086) => ({
   const result = p.focusWindow(714);
   check('focus: minimized -> restore + setforeground', result.ok === true && result.via === 'restore+setforeground', JSON.stringify(result));
   check('focus: ShowWindow(SW_RESTORE=9) called first', JSON.stringify(calls.showWindow) === JSON.stringify([[714, 9]]), JSON.stringify(calls.showWindow));
+}
+
+{
+  // 0.14.0: a tray-minimized DSH is hidden (Electron hide()), not iconic.
+  // SW_RESTORE does nothing there; Step 1.5 must SW_SHOW it first and the
+  // success via gains the 'show+' prefix.
+  const win = DSH_WINDOW(716);
+  win.visible = false;
+  const { loader, calls } = makeKoffiLoader({ windows: [win], foregroundHwnd: 555, focusSequence: [true] });
+  const p = createPresenter({ electronLoader: electronMissing, koffiLoader: loader });
+  const result = p.focusWindow(716);
+  check('focus: hidden window -> show + setforeground', result.ok === true && result.via === 'show+setforeground', JSON.stringify(result));
+  check('focus: hidden window got SW_SHOW(5), no restore', JSON.stringify(calls.showWindow) === JSON.stringify([[716, 5]]), JSON.stringify(calls.showWindow));
+  check('focus: show step recorded', result.steps[0] === 'show' && result.steps[1] === 'setforeground', JSON.stringify(result.steps));
+  check('focus: SW_SHOW made the stub window visible again', win.visible === true, String(win.visible));
+}
+
+{
+  // 0.14.0: a throwing SW_SHOW must not break the chain and must not claim
+  // the 'show+' prefix (the window was not actually shown).
+  const win = DSH_WINDOW(717);
+  win.visible = false;
+  const { loader } = makeKoffiLoader({ windows: [win], foregroundHwnd: 555, focusSequence: [true], showWindowThrows: 'boom' });
+  const p = createPresenter({ electronLoader: electronMissing, koffiLoader: loader });
+  const result = p.focusWindow(717);
+  check('focus: throwing SW_SHOW stays in steps without show+ prefix', result.ok === true && result.via === 'setforeground' && result.steps.includes('show-threw(boom)'), JSON.stringify(result));
 }
 
 {
